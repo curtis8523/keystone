@@ -896,6 +896,10 @@ class Config:
                 cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
         self.vision.allowed_cameras = list(cameras_by_id.values())
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
+        if self.vision.provider == "openvino" and self.vision.frame_layout == "separate":
+            # One labelled strip keeps prefill short on a local model: Qwen3-VL spends a token per
+            # 32x32 px, so a 3-frame strip is ~430 image tokens against ~1,500 for three 960 px frames.
+            self.vision.frame_layout = "strip"
         self.vision.multimodal_content_order = normalize_vision_option(
             "multimodal_content_order",
             self.vision.multimodal_content_order,

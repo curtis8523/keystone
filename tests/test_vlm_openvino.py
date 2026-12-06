@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from keystone import vlm_openvino
+from keystone import embedder, vlm_openvino
 from keystone.config import AccelerationConfig, Config, VisionConfig, load_config
 from keystone.ort_runtime import inference_health
 from keystone.vlm import VisionClient
@@ -176,6 +176,7 @@ def test_openvino_provider_config_and_env(tmp_path: Path, monkeypatch: pytest.Mo
     assert vision.provider == "openvino"
     assert vision.model == DEFAULT_OPENVINO_MODEL
     assert vision.max_concurrency == 1
+    assert vision.frame_layout == "strip"  # the default "separate" becomes one labelled strip
     assert vision.model_dir == str(tmp_path / "models" / "vision")
     assert vision.auto_download is True
 
@@ -261,14 +262,15 @@ def test_download_file_removes_partial_file_on_hash_mismatch(tmp_path: Path, mon
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr(vlm_openvino.urllib.request, "urlopen", lambda req, timeout: _Resp(b"payload"))
+    monkeypatch.setattr(embedder.urllib.request, "urlopen", lambda req, timeout: _Resp(b"payload"))
     dest = tmp_path / "f.bin"
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        vlm_openvino._download_file("https://example.invalid/f.bin", dest, "0" * 64, lambda n: None)
+        embedder._download_file("https://example.invalid/f.bin", dest, "0" * 64, lambda n: None)
     assert not dest.exists() and not (tmp_path / "f.bin.part").exists()
     good = hashlib.sha256(b"payload").hexdigest()
-    vlm_openvino._download_file("https://example.invalid/f.bin", dest, good, lambda n: None)
-    assert dest.read_bytes() == b"payload"
+    seen: list[int] = []
+    embedder._download_file("https://example.invalid/f.bin", dest, good, seen.append)
+    assert dest.read_bytes() == b"payload" and sum(seen) == len(b"payload")
 
 
 # ---------------------------------------------------------------------------
@@ -366,7 +368,7 @@ async def test_missing_exported_folder_fails_cleanly(tmp_path: Path, fake_openvi
 
 async def test_describe_tiles_frames_and_sends_the_schema(tmp_path: Path, fake_openvino):
     pipes: list[FakePipeline] = []
-    client = VisionClient(VisionConfig(provider="openvino", model=_local_model(tmp_path), frame_layout="separate"))
+    client = VisionClient(VisionConfig(provider="openvino", model=_local_model(tmp_path), frame_layout="strip"))
     assert client.local is not None
     client.local.pipeline_factory = lambda p, d, props: pipes.append(FakePipeline(p, d, props)) or pipes[-1]
     try:
@@ -384,8 +386,8 @@ async def test_describe_tiles_frames_and_sends_the_schema(tmp_path: Path, fake_o
         assert call["config"].do_sample is False and call["config"].max_new_tokens == 220
         assert client.ready and client.last_error is None
         status = client.local.status()
-        assert status["captions"] == 1 and status["state"] == "ready" and status["device"] == "GPU"
-        assert [m["id"] for m in status["models"]] == ["qwen3-vl-2b", "qwen3-vl-4b", "qwen3-vl-8b"]
+        assert status["state"] == "ready" and status["device"] == "GPU"
+        assert client.local.active_provider == "OpenVINOExecutionProvider(GPU)"
     finally:
         await client.close()
 

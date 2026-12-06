@@ -81,13 +81,8 @@ export interface VisionLocalStatus {
   loadSeconds?: number | null
   sizeBytes?: number
   downloadedBytes?: number
-  captions?: number
-  lastMs?: number | null
-  avgMs?: number | null
-  busySeconds?: number
   repo?: string
   revision?: string
-  models?: { id: string; label: string; sizeBytes: number }[]
 }
 
 export interface EmbeddingsStatus {

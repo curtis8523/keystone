@@ -9,20 +9,17 @@ The device follows ``acceleration.openvino_device`` (or ``vision.device``), with
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import json
 import logging
 import threading
 import time
-import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .brand import USER_AGENT
 from .config import AccelerationConfig, VisionConfig
 
 LOG = logging.getLogger(__name__)
@@ -35,7 +32,6 @@ DEFAULT_OPENVINO_MODEL = "qwen3-vl-4b"
 _MODEL_FILE = "openvino_language_model.xml"  # present in every exported VLM folder
 _VERIFIED_MARKER = ".keystone-verified"
 _HF_URL = "https://huggingface.co/{repo}/resolve/{revision}/{path}"
-_CHUNK = 1024 * 1024
 # Hint that detections share the GPU first. Even without it, detection latency barely moves while a
 # caption generates (the caption itself slows down); the hint is kept for GPUs that honour it.
 _GPU_PROPERTIES = {"MODEL_PRIORITY": "LOW"}
@@ -83,32 +79,24 @@ def normalize_openvino_model(value: Any, *, ollama_default: str = "") -> str:
     )
 
 
-def _download_file(url: str, dest: Path, expected_sha256: str, on_bytes: Callable[[int], None]) -> None:
-    tmp = dest.with_name(dest.name + ".part")
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    hasher = hashlib.sha256()
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=600) as resp, tmp.open("wb") as handle:
-            while chunk := resp.read(_CHUNK):
-                hasher.update(chunk)
-                handle.write(chunk)
-                on_bytes(len(chunk))
-        digest = hasher.hexdigest()
-        if digest != expected_sha256:
-            raise RuntimeError(f"SHA-256 mismatch for {dest.name}: expected {expected_sha256}, got {digest}")
-        tmp.replace(dest)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+def _size_ok(path: Path, meta: dict[str, Any]) -> bool:
+    return path.is_file() and path.stat().st_size == meta["size"]
 
 
-def _sha256(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(_CHUNK):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+def openvino_model_verified(key: str, model_dir: Path) -> bool:
+    """True when catalog model ``key`` is fully downloaded and verified in ``model_dir/key``.
+
+    A marker file records a verified revision, so this only compares file sizes instead of
+    re-hashing gigabytes.
+    """
+    spec = CATALOG[key]
+    folder = model_dir / key
+    marker = folder / _VERIFIED_MARKER
+    return (
+        all(_size_ok(folder / rel, meta) for rel, meta in spec["files"].items())
+        and marker.is_file()
+        and marker.read_text(encoding="utf-8").strip() == spec["revision"]
+    )
 
 
 def ensure_openvino_model(
@@ -119,20 +107,18 @@ def ensure_openvino_model(
     downloader: Downloader | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
-    """Make sure every file of catalog model ``key`` is in ``model_dir/key`` with the pinned hash.
+    """Make sure every file of catalog model ``key`` is in ``model_dir/key`` with the pinned hash."""
+    from .embedder import _download_file
+    from .face import _sha256_file
 
-    A marker file records a fully verified revision, so later starts only compare file sizes
-    instead of re-hashing gigabytes.
-    """
     spec = CATALOG[key]
     folder = model_dir / key
+    if openvino_model_verified(key, model_dir):
+        return folder
     marker = folder / _VERIFIED_MARKER
+    marker.unlink(missing_ok=True)
     files: dict[str, dict[str, Any]] = spec["files"]
     total = sum(int(f["size"]) for f in files.values())
-    sizes_ok = all((folder / rel).is_file() and (folder / rel).stat().st_size == f["size"] for rel, f in files.items())
-    if sizes_ok and marker.is_file() and marker.read_text(encoding="utf-8").strip() == spec["revision"]:
-        return folder
-    marker.unlink(missing_ok=True)
     fetch = downloader or _download_file
     done = 0
 
@@ -144,7 +130,7 @@ def ensure_openvino_model(
 
     for rel, meta in files.items():
         path = folder / rel
-        if path.is_file() and path.stat().st_size == meta["size"] and _sha256(path) == meta["sha256"]:
+        if _size_ok(path, meta) and _sha256_file(path) == meta["sha256"]:
             advance(int(meta["size"]))
             continue
         if not auto_download:
@@ -152,7 +138,6 @@ def ensure_openvino_model(
                 f"{key}: {rel} is missing or changed in {folder} and vision.auto_download is off"
             )
         url = _HF_URL.format(repo=spec["repo"], revision=spec["revision"], path=rel)
-        LOG.info("Downloading %s -> %s", url, path)
         path.parent.mkdir(parents=True, exist_ok=True)
         fetch(url, path, meta["sha256"], advance)
     marker.write_text(spec["revision"] + "\n", encoding="utf-8")
@@ -212,10 +197,6 @@ class OpenVinoCaptioner:
         self.download_done = 0
         self.download_total = int(self.spec["size"]) if self.spec else 0
         self.load_seconds: float | None = None
-        self.generations = 0
-        self.total_ms = 0.0
-        self.last_ms: float | None = None
-        self.busy_since: float | None = None
         self.structured = True
         self.downloader: Downloader | None = None
         self.pipeline_factory: Callable[[str, str, dict[str, Any]], Any] | None = None
@@ -253,6 +234,24 @@ class OpenVinoCaptioner:
 
         return openvino_genai.VLMPipeline(path, device, **props)
 
+    def _open_pipeline(self, path: str, device: str) -> Any:
+        props: dict[str, Any] = {"CACHE_DIR": self.cache_dir} if self.cache_dir else {}
+        if device.startswith("GPU"):
+            props.update(_GPU_PROPERTIES)
+        try:
+            return self._new_pipeline(path, device, props)
+        except Exception as exc:
+            if "MODEL_PRIORITY" not in props or "priority" not in str(exc).lower():
+                raise
+            props.pop("MODEL_PRIORITY")  # older plugin builds reject the hint
+            return self._new_pipeline(path, device, props)
+
+    @property
+    def active_provider(self) -> str:
+        from .ort_runtime import OPENVINO_EP
+
+        return f"{OPENVINO_EP}({self.device})" if self.device and self._session is not None else "unloaded"
+
     def _load_sync(self) -> None:
         from .ort_runtime import OPENVINO_EP, GuardedSession
 
@@ -263,34 +262,27 @@ class OpenVinoCaptioner:
             candidates, reason = device_candidates(self.requested_device)
             errors: list[str] = [reason] if reason else []
             started = time.monotonic()
+            fallback: str | None = None
             for device in candidates:
-                props: dict[str, Any] = {"CACHE_DIR": self.cache_dir} if self.cache_dir else {}
-                if device.startswith("GPU"):
-                    props.update(_GPU_PROPERTIES)
+                fallback = "; ".join(errors) or None
                 try:
-                    try:
-                        pipe = self._new_pipeline(path, device, props)
-                    except Exception as exc:
-                        if "MODEL_PRIORITY" not in props or "priority" not in str(exc).lower():
-                            raise
-                        props.pop("MODEL_PRIORITY")  # older plugin builds reject the hint
-                        pipe = self._new_pipeline(path, device, props)
-                    session = GuardedSession(
-                        _PipelineRunner(pipe), label=self.label, provider=f"{OPENVINO_EP}({device})",
+                    self._session = GuardedSession(
+                        _PipelineRunner(self._open_pipeline(path, device)), label=self.label,
+                        provider=f"{OPENVINO_EP}({device})",
                         requested_provider=f"{OPENVINO_EP}({self.requested_device})",
-                        fallback_reason="; ".join(errors) or None,
+                        fallback_reason=fallback,
                     )
-                    self._session = session
                     self.device = device
                     self._warm_up()
                     break
                 except Exception as exc:
-                    self._session = None
+                    self._session = None  # drop the failed pipeline before the next device loads its own
+                    self.state = "loading"
                     errors.append(f"{device}: {type(exc).__name__}: {exc}"[:400])
                     LOG.warning("Local vision model failed on %s: %s", device, exc)
             if self._session is None:
                 raise RuntimeError("; ".join(errors) or "no OpenVINO device could load the model")
-            self.fallback_reason = "; ".join(errors) or None
+            self.fallback_reason = fallback
             self.load_seconds = round(time.monotonic() - started, 1)
             self.last_error = None
             self.state = "ready"
@@ -306,7 +298,7 @@ class OpenVinoCaptioner:
         buf = io.BytesIO()
         Image.new("RGB", _WARMUP_SIZE, (40, 40, 40)).save(buf, format="JPEG")
         schema = {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]}
-        self._generate_sync("Return JSON.", "Describe this image.", [buf.getvalue()], schema, 32, None, count=False)
+        self._generate_sync("Return JSON.", "Describe this image.", [buf.getvalue()], schema, 32, threading.Event())
 
     # -- generation ----------------------------------------------------------------------------
     async def generate(
@@ -330,14 +322,14 @@ class OpenVinoCaptioner:
 
     def _generate_sync(
         self, system: str, user: str, images: list[bytes], schema: dict[str, Any] | None,
-        max_tokens: int, cancel: threading.Event | None, *, count: bool = True,
+        max_tokens: int, cancel: threading.Event,
     ) -> str:
         import numpy as np
         import openvino
         import openvino_genai as og
         from PIL import Image
 
-        if cancel is not None and cancel.is_set():
+        if cancel.is_set():
             raise _Cancelled()
         session = self._session
         if session is None:
@@ -359,34 +351,23 @@ class OpenVinoCaptioner:
                 self.structured = False
 
         def streamer(_text: str) -> Any:
-            stop = cancel is not None and cancel.is_set()
-            return (og.StreamingStatus.CANCEL if stop else og.StreamingStatus.RUNNING).value
+            return (og.StreamingStatus.CANCEL if cancel.is_set() else og.StreamingStatus.RUNNING).value
 
-        started = time.monotonic()
-        self.busy_since = started
         try:
             try:
                 result = session.run(system, user, tensors, config, streamer)
             except Exception as exc:
-                if not (schema and self.structured) or (cancel is not None and cancel.is_set()):
+                if not (schema and self.structured) or cancel.is_set():
                     raise
                 LOG.warning("Structured generation failed (%s); retrying without a schema", exc)
                 self.structured = False
                 config.structured_output_config = None
                 result = session.run(system, user, tensors, config, streamer)
         except Exception:
-            if count:
-                self.state = "idle"  # reload on the next caption (GuardedSession reported any GPU loss)
+            self.state = "idle"  # reload on the next caption (GuardedSession reported any GPU loss)
             raise
-        finally:
-            self.busy_since = None
-        if cancel is not None and cancel.is_set():
+        if cancel.is_set():
             raise _Cancelled()
-        if count:
-            elapsed = (time.monotonic() - started) * 1000
-            self.generations += 1
-            self.total_ms += elapsed
-            self.last_ms = round(elapsed)
         texts = getattr(result, "texts", None)
         return str(texts[0] if texts else result)
 
@@ -406,11 +387,6 @@ class OpenVinoCaptioner:
             "lastError": self.last_error,
             "loadSeconds": self.load_seconds,
             "sizeBytes": self.download_total,
-            "captions": self.generations,
-            "lastMs": self.last_ms,
-            "avgMs": round(self.total_ms / self.generations) if self.generations else None,
-            "busySeconds": round(time.monotonic() - self.busy_since) if self.busy_since else 0,
-            "models": [{"id": k, "label": v["label"], "sizeBytes": v["size"]} for k, v in CATALOG.items()],
         }
         if self.spec:
             out["repo"] = self.spec["repo"]

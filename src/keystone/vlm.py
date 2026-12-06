@@ -564,10 +564,6 @@ class VisionClient:
             if summary_only
             else normalize_frame_layout(getattr(self.config, "frame_layout", "separate"))
         )
-        if self.local is not None and layout == "separate":
-            # One labelled strip keeps prefill short on a local model: Qwen3-VL spends a token per
-            # 32x32 px, so a 3-frame strip is ~430 image tokens against ~1,500 for three 960 px frames.
-            layout = "strip"
 
         if summary_only:
             prepared = [prepare_image_jpeg(selected[0], max_side=max_side)]
@@ -645,7 +641,6 @@ class VisionClient:
                     " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
                     "and attribute values in lowercase English."
                 )
-        b64_images = [base64.b64encode(img).decode("ascii") for img in prepared]
         people_line = build_people_line(people)
         if people_line:
             user_prompt += f"\n{people_line}"
@@ -662,6 +657,7 @@ class VisionClient:
             )
 
         provider = self.config.provider.lower()
+        b64_images = [] if self.local is not None else [base64.b64encode(img).decode("ascii") for img in prepared]
         if provider == "ollama":
             raw_text = await self._call_ollama(
                 system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
@@ -674,7 +670,7 @@ class VisionClient:
             raw_text = await self._call_anthropic(
                 system_prompt, user_prompt, b64_images, max_tokens=max_tokens
             )
-        elif provider == "openvino" and self.local is not None:
+        elif self.local is not None:
             raw_text = await self.local.generate(
                 system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
             )

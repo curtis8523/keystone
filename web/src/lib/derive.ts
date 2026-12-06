@@ -763,9 +763,10 @@ export function deriveServices(
     vOn && (vis.protectAiSummary === false || ctrl.protectAiSettings?.aiSummary === false)
   const localDevice = str(local?.device).toUpperCase()
   const localFellBack = Boolean(local?.fallbackReason) && localDevice === "CPU"
+  const localProvider = localDevice ? `OpenVINOExecutionProvider(${localDevice})` : "OpenVINO"
   const localChip: Chip = {
-    label: localDevice ? `OpenVINO · ${localDevice}` : "OpenVINO",
-    tone: localFellBack ? "warn" : localDevice && localDevice !== "CPU" ? "info" : "neutral",
+    label: providerLabel(localProvider),
+    tone: localFellBack ? "warn" : providerIsHardware(localProvider) ? "info" : "neutral",
     ...(local?.fallbackReason
       ? { title: `Requested ${str(local.requestedDevice)}: ${str(local.fallbackReason)}` }
       : {}),

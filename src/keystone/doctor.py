@@ -376,15 +376,14 @@ def _report_local_vision(cfg: Config, check: Callable[[str, bool], None]) -> Non
     """vision.provider openvino: the runtime is installed and the model is on disk or downloadable."""
     import importlib.util
 
-    from .vlm_openvino import _VERIFIED_MARKER, CATALOG
+    from .vlm_openvino import _MODEL_FILE, CATALOG, openvino_model_verified
 
     check("OpenVINO GenAI (local captions)", importlib.util.find_spec("openvino_genai") is not None)
     spec = CATALOG.get(cfg.vision.model)
     if spec is None:
-        check(f"Local vision model folder {cfg.vision.model}", Path(cfg.vision.model, "openvino_language_model.xml").is_file())
+        check(f"Local vision model folder {cfg.vision.model}", Path(cfg.vision.model, _MODEL_FILE).is_file())
         return
-    marker = Path(cfg.vision.model_dir, cfg.vision.model, _VERIFIED_MARKER)
-    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == spec["revision"]:
+    if openvino_model_verified(cfg.vision.model, Path(cfg.vision.model_dir)):
         check(f"Local vision model {spec['label']}", True)
     elif cfg.vision.auto_download:
         print(f"INFO  Local vision model {spec['label']} downloads on first use ({spec['size'] / 1e9:.1f} GB)")

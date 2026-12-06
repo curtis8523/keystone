@@ -8,7 +8,7 @@ import logging
 import math
 import time
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Protocol
@@ -246,7 +246,9 @@ def _clip_text_feed(
     return feed
 
 
-def _download_file(url: str, dest: Path, expected_sha256: str | None = None) -> None:
+def _download_file(
+    url: str, dest: Path, expected_sha256: str | None = None, on_bytes: Callable[[int], None] | None = None
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     LOG.info("Downloading %s -> %s", url, dest)
@@ -260,6 +262,8 @@ def _download_file(url: str, dest: Path, expected_sha256: str | None = None) -> 
                     break
                 hasher.update(chunk)
                 out.write(chunk)
+                if on_bytes is not None:
+                    on_bytes(len(chunk))
         digest = hasher.hexdigest()
         if expected_sha256 and digest != expected_sha256:
             raise RuntimeError(

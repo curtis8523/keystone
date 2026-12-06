@@ -149,7 +149,6 @@ class KeystoneRuntime:
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
         console_info = (self.store.state.get("console_info") or {}) if self.store else {}
-        vision_auth_error = getattr(self.vision, "auth_error", None) if ai_key else None
         vision_local = getattr(self.vision, "local", None) if ai_key else None
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
@@ -196,13 +195,8 @@ class KeystoneRuntime:
                 "baseUrl": self.config.vision.base_url if ai_key and vision_local is None else "",
                 "frameLayout": self.config.vision.frame_layout,
                 "maxFrames": self.config.vision.max_frames,
-                "ready": (
-                    ai_key
-                    and getattr(self.vision, "enabled", False)
-                    and not vision_auth_error
-                    and (vision_local is None or vision_local.state == "ready")
-                ),
-                "lastError": vision_auth_error or (vision_local.last_error if vision_local else None),
+                "ready": ai_key and getattr(self.vision, "ready", False),
+                "lastError": getattr(self.vision, "last_error", None) if ai_key else None,
                 **({"local": vision_local.status()} if vision_local is not None else {}),
                 **(
                     {"protectAiSummary": protect_ai["aiSummary"]}
@@ -260,8 +254,7 @@ class KeystoneRuntime:
             active["faceEnhancer"] = str(getattr(self.enhancer, "active_provider", "unloaded"))
         vision_local = getattr(self.vision, "local", None)
         if vision_local is not None:
-            device = vision_local.device
-            active["visionCaptioner"] = f"OpenVINOExecutionProvider({device})" if device else "unloaded"
+            active["visionCaptioner"] = vision_local.active_provider
         if self.stt is not None:
             enc_prov = getattr(self.stt, "encoder_provider", None)
             dec_prov = getattr(self.stt, "decoder_provider", None)

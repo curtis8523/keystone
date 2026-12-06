@@ -288,9 +288,9 @@ keystone_collect_setup() {
         ;;
       openvino | OPENVINO)
         vision_provider="openvino"
-        vision_model=$(ask "  Model size [2b / 4b / 8b, default 4b]: ")
+        vision_model=$(ask "  Model size [2b / 4b / 8b, default 4b]: " | tr '[:upper:]' '[:lower:]')
         case "${vision_model:-4b}" in
-          2b | 4b | 8b | 2B | 4B | 8B) vision_model="qwen3-vl-$(printf '%s' "${vision_model:-4b}" | tr '[:upper:]' '[:lower:]')" ;;
+          2b | 4b | 8b) vision_model="qwen3-vl-${vision_model:-4b}" ;;
           *) die "Enter 2b, 4b or 8b for the built-in model size." ;;
         esac
         ;;
