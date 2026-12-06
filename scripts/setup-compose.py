@@ -32,7 +32,8 @@ from typing import NamedTuple
 KEYSTONE_ID = "10001"  # UID and GID of the keystone user in the image
 DRI_DIR = Path("/dev/dri")
 RAW_BASE_URL = "https://raw.githubusercontent.com/seeARMS/keystone"
-COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+# In Docker Compose's own lookup order, so the file named in a printed command is the one `up` would use.
+COMPOSE_FILENAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 
 VISION_PROVIDERS = ("ollama", "openai-compatible", "openai", "anthropic", "openvino", "disabled")
 CLOUD_BASE_URLS = {
@@ -531,7 +532,7 @@ def print_summary(
     written_model: str | None = None,
     web_bind_host: str = "127.0.0.1",
     web_port: str = "8088",
-    compose_cmd: str = "docker compose",
+    start_cmd: str = "docker compose up -d",
     warn_aiport_port_conflict: bool = False,
 ) -> None:
     vision_on = vision.provider != "disabled"
@@ -597,7 +598,7 @@ def print_summary(
         intel.append("Speech-to-Text")
 
     print("\nNext steps:")
-    print(f"  1. Start Keystone: {start_command(compose_cmd, vision.provider)}")
+    print(f"  1. Start Keystone: {start_cmd}")
     print('  2. In UniFi Protect → UniFi Devices, adopt the AI Key "keystone" (ubnt / ubnt).')
     if features.get("aiport"):
         print("     Also adopt the AI Port and pair your ONVIF / legacy UniFi cameras to it.")
@@ -631,10 +632,10 @@ def print_summary(
         print(f"  {step}. Status dashboard: http://{host_disp}:{web_port} (no login).")
 
 
-def start_command(compose_cmd: str, vision_provider: str | None) -> str:
-    """The `up` command; the built-in OpenVINO model needs the Intel override."""
+def start_command(compose_cmd: str, vision_provider: str, base_file: str = "docker-compose.yml") -> str:
+    """The `up` command; the built-in OpenVINO model needs the Intel override on top of the base file."""
     if vision_provider == "openvino":
-        return f"{compose_cmd} -f docker-compose.yml -f {INTEL_COMPOSE_FILE} up -d"
+        return f"{compose_cmd} -f {base_file} -f {INTEL_COMPOSE_FILE} up -d"
     return f"{compose_cmd} up -d"
 
 
@@ -701,15 +702,18 @@ def main(target: Path | None = None) -> None:
         create_file(config, contents)
         created = (vision, features, written_model, web_bind_host, web_port)
 
-    compose_file = work_dir / "docker-compose.yml"
-    if not any((work_dir / name).is_file() for name in COMPOSE_FILENAMES):
+    base_compose = next((name for name in COMPOSE_FILENAMES if (work_dir / name).is_file()), None)
+    if base_compose is None:
+        compose_file = work_dir / "docker-compose.yml"
         if compose_file.is_symlink() or compose_file.exists():
             raise SystemExit(f"Setup requires a regular local path for {compose_file.name}.")
         create_file(compose_file, fetch_repo_file("docker-compose.yml"), mode=0o644)
+        base_compose = compose_file.name
+    # Keystone's Config lowercases the provider, so a kept `provider: OpenVINO` counts too.
     vision_provider = (
         created[0].provider if created is not None
-        else get_yaml_field(config.read_text(encoding="utf-8"), "vision", "provider")
-    )
+        else get_yaml_field(config.read_text(encoding="utf-8"), "vision", "provider") or ""
+    ).strip().lower()
     intel_file = work_dir / INTEL_COMPOSE_FILE
     if vision_provider == "openvino" and not intel_file.is_file():
         if intel_file.is_symlink() or intel_file.exists():
@@ -725,7 +729,7 @@ def main(target: Path | None = None) -> None:
     )
     subprocess.run([*privileged, "chgrp", env["KEYSTONE_CONFIG_GID"], config], check=True)
     subprocess.run([*privileged, "chmod", "0640", config], check=True)
-    compose_cmd = docker_compose_cmd(os.environ)
+    start_cmd = start_command(docker_compose_cmd(os.environ), vision_provider, base_compose)
     if created is not None:
         vision, features, written_model, web_bind_host, web_port = created
         print_summary(
@@ -734,11 +738,11 @@ def main(target: Path | None = None) -> None:
             written_model=written_model,
             web_bind_host=web_bind_host,
             web_port=web_port,
-            compose_cmd=compose_cmd,
+            start_cmd=start_cmd,
             warn_aiport_port_conflict=bool(features.get("aiport")) and tcp_port_in_use(443),
         )
     else:
-        print(f"Existing config.yaml kept. Run {start_command(compose_cmd, vision_provider)} to start Keystone.")
+        print(f"Existing config.yaml kept. Run {start_cmd} to start Keystone.")
 
 
 if __name__ == "__main__":

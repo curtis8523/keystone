@@ -238,6 +238,19 @@ def test_compose_setup_builtin_openvino_model(setup_compose, tmp_path, monkeypat
     assert fetched == ["docker-compose.intel.yml"]
     (tmp_path / "docker-compose.intel.yml").unlink()
 
+    # A kept provider counts in any case (Config lowercases it), and the command names the compose file present.
+    config_text = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert "provider: openvino" in config_text
+    (tmp_path / "config.yaml").write_text(config_text.replace("provider: openvino", "provider: OpenVINO"), encoding="utf-8")
+    (tmp_path / "docker-compose.yml").rename(tmp_path / "compose.yaml")
+    setup_compose.main()
+    out = capsys.readouterr().out
+    assert "Run sudo docker compose -f compose.yaml -f docker-compose.intel.yml up -d to start Keystone." in out
+    assert fetched == ["docker-compose.intel.yml"] * 2
+    assert not (tmp_path / "docker-compose.yml").exists()
+    (tmp_path / "compose.yaml").rename(tmp_path / "docker-compose.yml")
+    (tmp_path / "docker-compose.intel.yml").unlink()
+
     (tmp_path / "config.yaml").unlink()
     with monkeypatch.context() as setup_vars:
         setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
