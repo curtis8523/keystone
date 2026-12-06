@@ -292,6 +292,9 @@ def test_compact_prompt_rules_and_schema_compatibility():
         ("A van parks.", ["white", "delivery", "ups"], None, ["white", "delivery", "ups"], None),
         # An unrecognised make is still checked against the sentence.
         ("A black sedan waits.", ["sedan"], "Cadillac", ["sedan"], None),
+        # A body type shared with the sentence doesn't support the make in front of it.
+        ("A silver SUV passes.", ["suv"], "Ford SUV", ["suv"], None),
+        ("A silver SUV passes.", ["suv"], "Polestar SUV", ["suv"], None),
     ],
 )
 def test_parse_drops_vehicle_makes_the_description_does_not_name(description, tags, make, kept_tags, kept_make):

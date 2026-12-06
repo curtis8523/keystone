@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, VisionConfig
-from .taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES
+from .taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES, VEHICLE_TYPE_WORDS
 from .text_utils import tokenize_words
 
 if TYPE_CHECKING:
@@ -277,7 +277,11 @@ def _ground_vehicle_makes(
     (a "ford" tag on "A blue car drives past"). The sentence is the model's committed claim.
     """
     named = _make_words(description)
-    if named.isdisjoint(_make_words(attrs.get("vehicle_make", ""))):
+    # A known make must itself be named; a shared body type ("Ford SUV" on "silver SUV") is no support.
+    make = _make_words(attrs.get("vehicle_make", "")) - VEHICLE_TYPE_WORDS
+    known = make & VEHICLE_MAKES
+    supported = known <= named if known else bool(make & named)
+    if not supported:
         attrs = {k: v for k, v in attrs.items() if k != "vehicle_make"}
     return [t for t in tags if _make_words(t) & VEHICLE_MAKES <= named], attrs
 
