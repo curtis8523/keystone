@@ -318,7 +318,8 @@ vision:
 vision:
   provider: openvino
   model: qwen3-vl-4b      # qwen3-vl-2b (1.7 GB) | qwen3-vl-4b (2.9 GB, default) | qwen3-vl-8b (5.1 GB)
-  # device: GPU           # default: acceleration.openvino_device, falling back to CPU
+  # device: GPU           # default: acceleration.openvino_device, falling back to CPU;
+                          # acceleration.enabled: false or cpu_models: [vlm:qwen3-vl-4b] keeps it on CPU
 ```
 
   The model downloads once, on first start, from a pinned Hugging Face revision; each file is checked against its SHA-256 and kept in `<state_dir>/models/vision` (set `vision.auto_download: false` to require files placed there yourself, or point `model` at a folder exported with `optimum-cli`). Captions run one at a time on their own thread (with a low-priority hint on GPU), and an AI Summary request stops a running caption at the next token. The dashboard's Vision captions card shows the model, its device, download progress and any CPU fallback. As a guide, on an Iris Xe laptop GPU (i7-1360P) a 3-frame caption takes about 5 s with 2B, 8 s with 4B and 12 s with 8B (about 9 s and 14 s for 2B and 4B on its CPU). Detections keep their speed while a caption runs; the caption is what slows down when the GPU is busy.

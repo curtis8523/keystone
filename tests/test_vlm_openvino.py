@@ -310,6 +310,22 @@ def test_device_candidates_follow_acceleration_and_fall_back_to_cpu(monkeypatch:
     assert device_candidates("GPU")[0] == ["CPU"]
 
 
+@pytest.mark.parametrize(
+    ("accel", "device", "expected"),
+    [
+        ({}, "", "AUTO:GPU,CPU"),
+        ({}, "GPU.1", "GPU.1"),
+        ({"enabled": False}, "", "CPU"),
+        ({"enabled": False}, "GPU", "CPU"),  # CPU mode wins over vision.device, like every other model
+        ({"cpu_models": ["vlm:qwen3-vl-4b"]}, "GPU", "CPU"),
+        ({"cpu_models": ["vlm:qwen3-vl-8b"]}, "", "AUTO:GPU,CPU"),
+    ],
+)
+def test_cpu_mode_and_cpu_models_keep_captions_on_cpu(accel: dict[str, Any], device: str, expected: str):
+    vision = VisionConfig(provider="openvino", model="qwen3-vl-4b", device=device)
+    assert OpenVinoCaptioner(vision, AccelerationConfig(**accel)).requested_device == expected
+
+
 # ---------------------------------------------------------------------------
 # Loading, generation, cancellation
 # ---------------------------------------------------------------------------

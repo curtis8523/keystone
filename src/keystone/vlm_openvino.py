@@ -186,10 +186,12 @@ class OpenVinoCaptioner:
         self.model = vision.model
         self.spec = CATALOG.get(self.model)
         self.model_dir = Path(vision.model_dir or "models/vision")
-        self.requested_device = (vision.device or accel.openvino_device or "AUTO:GPU,CPU").strip()
+        self.label = f"vlm:{self.model if self.spec else Path(self.model).name}"
+        # Same CPU rule as the ONNX sessions: CPU mode, or this model's label in acceleration.cpu_models.
+        forced_cpu = not accel.enabled or self.label in accel.cpu_models
+        self.requested_device = "CPU" if forced_cpu else (vision.device or accel.openvino_device or "AUTO:GPU,CPU").strip()
         self.cache_dir = str(Path(accel.openvino_cache_dir) / "genai") if accel.openvino_cache_dir else ""
         self.auto_download = bool(vision.auto_download)
-        self.label = f"vlm:{self.model if self.spec else Path(self.model).name}"
         self.state = "idle"  # idle | downloading | loading | ready | failed
         self.device: str | None = None
         self.fallback_reason: str | None = None
