@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import json
 from collections.abc import AsyncIterator
 from io import BytesIO
 from pathlib import Path
@@ -238,6 +239,9 @@ def test_compact_prompt_rules_and_schema_compatibility():
         "vehicle_type": "pickup truck",
     }
 
+    # Car makes appear in the prompt only as a rule, never as examples a small model can copy.
+    assert not any(make in DEFAULT_SYSTEM_PROMPT for make in ("Tesla", "Toyota", "Ford"))
+
     no_attrs = parse_vision_output('{"description":"Brown dog running.","tags":["dog"]}')
     assert no_attrs.attributes == {}
 
@@ -271,6 +275,29 @@ def test_compact_prompt_rules_and_schema_compatibility():
         '{"description":"Deer on driveway.","tags":["deer"],"subjects":["deer"]}'
     )
     assert invalid_subjects.subjects is None
+
+
+@pytest.mark.parametrize(
+    ("description", "tags", "make", "kept_tags", "kept_make"),
+    [
+        # Issue #143: no make in the sentence, so the make tags and attribute are dropped.
+        ("A blue car drives past parked cars.", ["blue", "car", "ford", "blue ford"], "Toyota", ["blue", "car"], None),
+        # Named makes, including possessives and multi-word values, survive.
+        ("A red Tesla's door opens.", ["red", "tesla", "car"], "Tesla", ["red", "tesla", "car"], "Tesla"),
+        ("Silver Ford pickup pulls out.", ["ford", "pickup"], "Ford F-150", ["ford", "pickup"], "Ford F-150"),
+        # Only makes need support: other tags and unlisted words are left alone.
+        ("A van parks.", ["white", "delivery", "ups"], None, ["white", "delivery", "ups"], None),
+        # An unrecognised make is still checked against the sentence.
+        ("A black sedan waits.", ["sedan"], "Cadillac", ["sedan"], None),
+    ],
+)
+def test_parse_drops_vehicle_makes_the_description_does_not_name(description, tags, make, kept_tags, kept_make):
+    attributes = {"vehicle_color": "blue"} | ({"vehicle_make": make} if make else {})
+    result = parse_vision_output(json.dumps({"description": description, "tags": tags, "attributes": attributes}))
+
+    assert result.tags == kept_tags
+    assert result.attributes.get("vehicle_make") == kept_make
+    assert result.attributes["vehicle_color"] == "blue"
 
 
 @pytest.mark.parametrize(

@@ -353,3 +353,8 @@ OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
         }
     ),
 }
+
+# Vehicle manufacturers: a caption must name one before Keystone tags it.
+VEHICLE_MAKES: frozenset[str] = (OBJECT_FILTER_WORDS["vehicle"] - VEHICLE_TYPE_WORDS) | frozenset(
+    {"chevy", "vw", "volvo", "gmc", "ram", "dodge"}
+)

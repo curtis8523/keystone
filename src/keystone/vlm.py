@@ -17,6 +17,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, VisionConfig
+from .taxonomy import VEHICLE_MAKES
+from .text_utils import tokenize_words
 
 if TYPE_CHECKING:
     from .vlm_openvino import OpenVinoCaptioner
@@ -62,7 +64,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "(driving past, turning in, pulling out, walking, parked). Only say parked if stationary across frames or unmistakable.\n"
     "Use layout hints for direction and related sightings to carry over details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
-    "State only clearly visible details — vehicles: color, brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (no guessed models); "
+    "State only clearly visible details — vehicles: color, make only if badged, carrier (UPS, FedEx, Amazon, USPS), body type (no guessed models); "
     "people: clothing, accessories, action; animals: species, color.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
@@ -266,6 +268,21 @@ def _strip_think_and_fences(text: str) -> str:
     return _FENCE_RE.sub("", _THINK_RE.sub("", text).strip()).strip()
 
 
+def _ground_vehicle_makes(
+    description: str, tags: list[str], attrs: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
+    """Drop vehicle makes the description doesn't name, from tags and ``vehicle_make``.
+
+    Small models fill tags and vehicle_make with plausible brands for unbadged cars
+    (a "ford" tag on "A blue car drives past"). The sentence is the model's committed claim.
+    """
+    named = set(tokenize_words(description))
+    make = attrs.get("vehicle_make", "")
+    if named.isdisjoint(tokenize_words(make)):
+        attrs = {k: v for k, v in attrs.items() if k != "vehicle_make"}
+    return [t for t in tags if set(tokenize_words(t)) & VEHICLE_MAKES <= named], attrs
+
+
 def parse_vision_output(raw_text: str) -> VisionResult:
     """Parse structured JSON from VLM output, tolerating fenced JSON or plain text."""
     raw = (raw_text or "").strip()
@@ -325,6 +342,7 @@ def parse_vision_output(raw_text: str) -> VisionResult:
         if isinstance(raw_attrs, dict)
         else {}
     )
+    tags, attrs = _ground_vehicle_makes(desc, tags, attrs)
     raw_subjects = parsed.get("subjects")
     subjects: list[str] | None = None
     if isinstance(raw_subjects, list):

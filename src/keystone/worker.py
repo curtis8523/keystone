@@ -60,6 +60,7 @@ from .taxonomy import (
     DELIVERY_TOKENS,
     EXTENDED_CARRIER_BRANDS,
     OBJECT_FILTER_WORDS,
+    VEHICLE_MAKES,
     VEHICLE_TYPE_WORDS,
     WILDLIFE_SPECIES,
     singular_candidates,
@@ -178,7 +179,7 @@ _EMPTY_SCENE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
 _FALLBACK_VEHICLE_TYPES = VEHICLE_TYPE_WORDS | {"coupe", "hatchback", "wagon", "crossover", "camper", "rv"}
 _HINT_VEHICLE_TYPES = _FALLBACK_VEHICLE_TYPES | PROTECT_VEHICLE_TYPES.keys()
 _FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
-    "vehicle": OBJECT_FILTER_WORDS["vehicle"] | _FALLBACK_VEHICLE_TYPES | {"chevy", "vw", "volvo", "gmc", "ram", "dodge"},
+    "vehicle": _FALLBACK_VEHICLE_TYPES | VEHICLE_MAKES,
     "person": OBJECT_FILTER_WORDS["person"]
     | frozenset(
         {
