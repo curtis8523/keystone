@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
@@ -372,6 +372,26 @@ def _report_discovery(cfg: Config) -> None:
                   "system services with sudo keystone macos install-daemons.")
 
 
+def _report_local_vision(cfg: Config, check: Callable[[str, bool], None]) -> None:
+    """vision.provider openvino: the runtime is installed and the model is on disk or downloadable."""
+    import importlib.util
+
+    from .vlm_openvino import _VERIFIED_MARKER, CATALOG
+
+    check("OpenVINO GenAI (local captions)", importlib.util.find_spec("openvino_genai") is not None)
+    spec = CATALOG.get(cfg.vision.model)
+    if spec is None:
+        check(f"Local vision model folder {cfg.vision.model}", Path(cfg.vision.model, "openvino_language_model.xml").is_file())
+        return
+    marker = Path(cfg.vision.model_dir, cfg.vision.model, _VERIFIED_MARKER)
+    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == spec["revision"]:
+        check(f"Local vision model {spec['label']}", True)
+    elif cfg.vision.auto_download:
+        print(f"INFO  Local vision model {spec['label']} downloads on first use ({spec['size'] / 1e9:.1f} GB)")
+    else:
+        check(f"Local vision model {spec['label']} (vision.auto_download is off)", False)
+
+
 def _report_acceleration(cfg: Config) -> None:
     report = acceleration_diagnostics(cfg.acceleration, cfg.ffmpeg_path)
     hardware = report["hardware"]
@@ -457,6 +477,8 @@ def command(path: str | None) -> int:
         check(f"Protect {cfg.controller.host}:{port}", _tcp_open(cfg.controller.host, port))
     if cfg.device.enabled and cfg.vision.provider.lower() == "ollama":
         check("Ollama API", ollama_reachable(cfg.vision.base_url))
+    if cfg.device.enabled and cfg.vision.provider.lower() == "openvino":
+        _report_local_vision(cfg, check)
     if cfg.device.enabled:
         _listener("AI Key TCP", cfg.device.bind_host, cfg.device.mgmt_port, socket.SOCK_STREAM)
     if cfg.aiport.enabled:

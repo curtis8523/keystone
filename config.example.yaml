@@ -96,11 +96,17 @@ aiport:
   package_threads: 2                # Shared ONNX CPU threads for D-FINE package inference
 
 vision:
-  provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled
+  provider: ollama                  # ollama | openai | openai-compatible | anthropic | openvino | disabled
   base_url: http://192.0.2.20:11434 # Address of your Ollama server (or http://127.0.0.1:11434 if local)
   model: qwen3.5:9b                 # Any vision-capable model (e.g. qwen3.5:9b, qwen3.5:4b, gpt-4o)
   language: ""                      # Caption and AI Summary language (e.g. French). Empty, English, or en uses the default.
                                     # Override with KEYSTONE_VISION_LANGUAGE. Structured fields stay English.
+  # provider: openvino runs a built-in Qwen3-VL model inside Keystone (no server, no base_url).
+  # Set model to qwen3-vl-2b (1.7 GB), qwen3-vl-4b (2.9 GB, default) or qwen3-vl-8b (5.1 GB), or a
+  # folder exported with optimum-cli. Needs the openvino extra (Intel image / KEYSTONE_ACCEL=intel).
+  # device: ""                      # openvino only: GPU | CPU | AUTO:GPU,CPU ("" = acceleration.openvino_device)
+  # model_dir: ""                   # openvino only: default <state_dir>/models/vision
+  # auto_download: true             # openvino only: download the pinned model on first use
   # For oMLX, LM Studio, or another OpenAI-compatible server, set provider to openai-compatible,
   # use its API base URL (e.g. http://192.0.2.20:1234/v1), and set model to the served model ID.
   # A bare host defaults to /v1. Include the full API path for gateways with a prefix.

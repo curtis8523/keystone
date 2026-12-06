@@ -312,6 +312,16 @@ vision:
   # api_key: set-if-required
 ```
 
+- **Built-in model (OpenVINO, no server):** set `provider: openvino` to run a Qwen3-VL caption model inside Keystone on the same Intel GPU (or CPU) it already uses for detections. It needs the OpenVINO packages: the `-intel` Docker images, the Home Assistant app on amd64, or `KEYSTONE_ACCEL=intel` for native installs.
+
+```yaml
+vision:
+  provider: openvino
+  model: qwen3-vl-4b      # qwen3-vl-2b (1.7 GB) | qwen3-vl-4b (2.9 GB, default) | qwen3-vl-8b (5.1 GB)
+  # device: GPU           # default: acceleration.openvino_device, falling back to CPU
+```
+
+  The model downloads once, on first start, from a pinned Hugging Face revision; each file is checked against its SHA-256 and kept in `<state_dir>/models/vision` (set `vision.auto_download: false` to require files placed there yourself, or point `model` at a folder exported with `optimum-cli`). Captions run one at a time on their own thread (with a low-priority hint on GPU), and an AI Summary request stops a running caption at the next token. The dashboard's Vision captions card shows the model, its device, download progress and any CPU fallback. As a guide, on an Iris Xe laptop GPU (i7-1360P) a 3-frame caption takes about 5 s with 2B, 8 s with 4B and 12 s with 8B (about 9 s and 14 s for 2B and 4B on its CPU). Detections keep their speed while a caption runs; the caption is what slows down when the GPU is busy.
 - **Hosted OpenAI or Anthropic:** set `provider` to `openai` or `anthropic`, `base_url` to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, plus `model` and `api_key`.
 - **Gemini Developer API:** set `provider: openai-compatible`, `base_url: https://generativelanguage.googleapis.com/v1beta/openai/`, `model: gemini-3.1-flash-lite`, and `api_key: "${GEMINI_API_KEY}"`. Set `GEMINI_API_KEY` in the Keystone service environment. See [Google's OpenAI compatibility guide](https://ai.google.dev/gemini-api/docs/openai).
 - **Skip descriptions:** set `vision.provider: disabled`. Find Anything search and detections still work with no vision server.
@@ -553,6 +563,8 @@ For **native installs**, install compatible OpenVINO and VA-API drivers for your
 ```bash
 pip uninstall -y onnxruntime
 pip install 'onnxruntime-openvino>=1.21.0' 'openvino>=2025.0.0'
+# Only for vision.provider: openvino (built-in caption model):
+pip install 'openvino-genai>=2026.0.0'
 ```
 
 Configure inference and video decode under `acceleration` in `config.yaml`.

@@ -215,6 +215,27 @@ def test_compose_setup_rejects_invalid_vision_inputs(setup_compose, tmp_path, mo
     assert not (tmp_path / "config.yaml").exists()
 
 
+def test_compose_setup_builtin_openvino_model(setup_compose, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", Mock(side_effect=[CONTROLLER, "openvino", "2B", "", "", "", "", "", ""]))
+    setup_compose.main()
+    config = load_config(tmp_path / "config.yaml")
+    assert (config.vision.provider, config.vision.model) == ("openvino", "qwen3-vl-2b")
+    assert "docker-compose.intel.yml" in capsys.readouterr().out
+
+    (tmp_path / "config.yaml").unlink()
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "openvino")
+        setup_compose.main()
+    assert load_config(tmp_path / "config.yaml").vision.model == "qwen3-vl-4b"
+
+    (tmp_path / "config.yaml").unlink()
+    (tmp_path / ".env").unlink()
+    monkeypatch.setattr("builtins.input", Mock(side_effect=[CONTROLLER, "openvino", "70b"]))
+    with pytest.raises(SystemExit, match="2b, 4b or 8b"):
+        setup_compose.main()
+
+
 def test_compose_rerun_preserves_existing_files(setup_compose, tmp_path):
     files = {
         tmp_path / ".env": f"KEYSTONE_CONTROLLER_IP={CONTROLLER}\nKEYSTONE_CONFIG_GID=10001\n",
@@ -632,7 +653,7 @@ write_if_changed() { cat >"$1"; }
             wheel_dir = download.split("--dest ", 1)[1].split(" ", 1)[0]
             cleanup = "pip uninstall -y onnxruntime onnxruntime-gpu"
             if mode == "cuda":
-                cleanup += " onnxruntime-openvino openvino openvino-telemetry"
+                cleanup += " onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers"
             assert actions == [
                 *app_install, cleanup,
                 f"pip install --quiet --disable-pip-version-check --no-index --find-links {wheel_dir} {reqs}",
@@ -644,7 +665,7 @@ write_if_changed() { cat >"$1"; }
             assert f'Environment="LD_LIBRARY_PATH={":".join(cuda_lib_dirs)}"\n' in unit
     else:
         cleanup_openvino = (
-            ["pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry"]
+            ["pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers"]
             if preinstalled == "onnxruntime-openvino" else []
         )
         assert actions == [*cleanup_openvino, base_install]
@@ -689,7 +710,7 @@ def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):
         check=True,
     )
     assert trace.read_text(encoding="utf-8").splitlines() == [
-        "pip uninstall -y openvino openvino-telemetry",
+        "pip uninstall -y openvino openvino-telemetry openvino-genai openvino-tokenizers",
         f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]",
     ]
 

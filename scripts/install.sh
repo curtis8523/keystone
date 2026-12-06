@@ -11,9 +11,11 @@
 #
 # Optional environment variables (for non-interactive installs):
 #   KEYSTONE_CONTROLLER_IP    UniFi Protect's IPv4 address (asked on first install)
-#   KEYSTONE_VISION_PROVIDER  ollama | openai-compatible | openai | anthropic | disabled
+#   KEYSTONE_VISION_PROVIDER  ollama | openai-compatible | openai | anthropic | openvino | disabled
+#                             (openvino = built-in model on this machine; installs the Intel packages)
 #   KEYSTONE_VISION_BASE_URL  Vision server URL (empty disables event descriptions for local providers)
-#   KEYSTONE_VISION_MODEL     Vision model name (default: qwen3.5:9b / gpt-4o-mini / claude-haiku-4-5)
+#   KEYSTONE_VISION_MODEL     Vision model name (default: qwen3.5:9b / gpt-4o-mini / claude-haiku-4-5;
+#                             openvino: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, default qwen3-vl-4b)
 #   KEYSTONE_VISION_API_KEY   API key (required for openai/anthropic; optional for openai-compatible)
 #   KEYSTONE_OLLAMA_URL       Legacy fallback for KEYSTONE_VISION_BASE_URL when using Ollama
 #   KEYSTONE_STT_ENABLED      true/false — Speech-to-Text event transcripts (interactive default: Y)
@@ -91,6 +93,12 @@ keystone_resolve_accel() {
   local interactive=$1 has_openvino=$2 has_cuda=$3 requested=${KEYSTONE_ACCEL:-}
   accel_mode=cpu
   accel_render_node=""
+  if [ "${vision_provider:-}" = openvino ]; then
+    # The built-in caption model runs on OpenVINO GenAI (GPU when present, else CPU).
+    [ "$requested" != cpu ] ||
+      die "KEYSTONE_VISION_PROVIDER=openvino needs the OpenVINO packages; use KEYSTONE_ACCEL=intel (it also runs on CPU)."
+    requested=intel
+  fi
   case "$requested" in
     cpu) return 0 ;;
     cuda | intel | openvino) ;;
@@ -119,6 +127,8 @@ keystone_resolve_accel() {
       if [ "$has_openvino" = true ] || [ -n "$accel_render_node" ] || [ "$(uname -sm)" = "Linux x86_64" ]; then
         accel_mode=intel
       else
+        [ "${vision_provider:-}" != openvino ] ||
+          die "The built-in OpenVINO caption model requires Linux x86_64; choose another vision provider."
         printf 'Intel GPU setup requires Linux x86_64. Using CPU packages.\n' >&2
       fi
       ;;
@@ -177,7 +187,7 @@ keystone_collect_setup() {
     vision_model=${KEYSTONE_VISION_MODEL:-}
     vision_api_key=${KEYSTONE_VISION_API_KEY:-}
     case "$vision_provider" in
-      "" | ollama | openai-compatible | openai | anthropic | disabled) ;;
+      "" | ollama | openai-compatible | openai | anthropic | openvino | disabled) ;;
       *) die "Invalid KEYSTONE_VISION_PROVIDER: '$vision_provider'." ;;
     esac
     # Only fall back to legacy KEYSTONE_OLLAMA_URL when using Ollama (or default provider),
@@ -208,6 +218,10 @@ keystone_collect_setup() {
           vision_model="claude-haiku-4-5"
         fi
       fi
+    elif [ "$vision_provider" = openvino ]; then
+      vision_url=""
+      vision_api_key=""
+      vision_model=${vision_model:-qwen3-vl-4b}
     elif [ -z "$vision_url" ]; then
       vision_provider="disabled"
     else
@@ -220,6 +234,7 @@ keystone_collect_setup() {
     printf '  3) OpenAI API (cloud)\n' >&2
     printf '  4) Anthropic API (cloud)\n' >&2
     printf '  5) Skip for now (Find Anything search still works without descriptions)\n' >&2
+    printf '  Or type openvino for the built-in model on this machine (Intel GPU or CPU, no server).\n' >&2
     choice=$(ask "Vision provider [1-5, default 1]: ")
     case "$choice" in
       http://* | https://*)
@@ -270,6 +285,14 @@ keystone_collect_setup() {
         else
           vision_provider="disabled"
         fi
+        ;;
+      openvino | OPENVINO)
+        vision_provider="openvino"
+        vision_model=$(ask "  Model size [2b / 4b / 8b, default 4b]: ")
+        case "${vision_model:-4b}" in
+          2b | 4b | 8b | 2B | 4B | 8B) vision_model="qwen3-vl-$(printf '%s' "${vision_model:-4b}" | tr '[:upper:]' '[:lower:]')" ;;
+          *) die "Enter 2b, 4b or 8b for the built-in model size." ;;
+        esac
         ;;
       5 | skip | SKIP | disabled | DISABLED | none | NONE)
         vision_provider="disabled"
@@ -446,7 +469,7 @@ PY
   if [ "${KEYSTONE_ACCEL:-}" = cuda ]; then
     [ -f "$cuda_requirements" ] || die "The selected Keystone ref has no docker/cuda-requirements.txt. Select a ref with CUDA support."
     cuda_args=(-r "$cuda_requirements")
-    conflicts+=(onnxruntime-openvino openvino openvino-telemetry)
+    conflicts+=(onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers)
   elif "$pip" show onnxruntime >/dev/null 2>&1; then
     # Repair a CPU overlay without changing the CUDA version or driver requirements.
     gpu_version=$("$VENV/bin/python" -I -c 'from importlib.metadata import version; print(version("onnxruntime-gpu"))')
@@ -496,10 +519,10 @@ PY
   elif [ "$has_openvino" = true ]; then
     # Either onnxruntime wheel's uninstall can remove files owned by the other;
     # also remove standalone OpenVINO packages so stale probes/telemetry don't linger.
-    "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry
-  elif "$pip" show openvino openvino-telemetry >/dev/null 2>&1; then
+    "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers
+  elif "$pip" show openvino openvino-telemetry openvino-genai >/dev/null 2>&1; then
     # Remove lingering standalone OpenVINO packages without touching a working CPU onnxruntime.
-    "$pip" uninstall -y openvino openvino-telemetry
+    "$pip" uninstall -y openvino openvino-telemetry openvino-genai openvino-tokenizers
   fi
   if [ "$has_cuda" = true ]; then
     # Reinstall both the app and CPU wheel from the staged wheels, even if the

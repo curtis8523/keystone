@@ -66,6 +66,28 @@ export interface VisionStatus {
   frameLayout?: string
   layout?: string
   protectAiSummary?: boolean
+  /** vision.provider openvino: the built-in caption model. */
+  local?: VisionLocalStatus
+}
+
+export interface VisionLocalStatus {
+  model?: string
+  label?: string
+  state?: string // idle | downloading | loading | ready | failed
+  device?: string | null
+  requestedDevice?: string
+  fallbackReason?: string | null
+  lastError?: string | null
+  loadSeconds?: number | null
+  sizeBytes?: number
+  downloadedBytes?: number
+  captions?: number
+  lastMs?: number | null
+  avgMs?: number | null
+  busySeconds?: number
+  repo?: string
+  revision?: string
+  models?: { id: string; label: string; sizeBytes: number }[]
 }
 
 export interface EmbeddingsStatus {

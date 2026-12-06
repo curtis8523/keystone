@@ -109,6 +109,12 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
         env["KEYSTONE_VISION_PROVIDER"] = "disabled"
         return env
 
+    if provider == "openvino":
+        # Built-in model (amd64/Intel image): no endpoint or key; Keystone validates the model.
+        env["KEYSTONE_VISION_PROVIDER"] = provider
+        if model:
+            env["KEYSTONE_VISION_MODEL"] = model
+        return env
     if provider not in {"ollama", "openai-compatible", "openai", "anthropic"}:
         raise ValueError("Select a supported vision_provider.")
     if provider == "openai-compatible" and not url:

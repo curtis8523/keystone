@@ -67,6 +67,7 @@ def test_unraid_template_variables():
         "openai-compatible",
         "openai",
         "anthropic",
+        "openvino",
         "disabled",
     ]
     assert not provider.text

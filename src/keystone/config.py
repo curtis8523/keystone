@@ -53,6 +53,7 @@ def normalize_camera_id(camera_id: str) -> str:
 
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
+DEFAULT_VISION_MODEL = "qwen3.5:9b"
 
 
 @dataclass
@@ -94,9 +95,10 @@ class DeviceConfig:
 
 @dataclass
 class VisionConfig:
-    provider: str = "ollama"  # "ollama", "openai", "openai-compatible", "anthropic", "disabled"
+    # "ollama", "openai", "openai-compatible", "anthropic", "openvino" (built-in local model), "disabled"
+    provider: str = "ollama"
     base_url: str = "http://127.0.0.1:11434"
-    model: str = "qwen3.5:9b"
+    model: str = DEFAULT_VISION_MODEL  # openvino: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder
     api_key: str = ""
     keep_alive: str = "30m"
     timeout_seconds: float = 75.0
@@ -120,6 +122,11 @@ class VisionConfig:
     structured_output: str = "json_object"  # "json_object" | "json_schema" | "none"
     caption_object_types: list[str] = field(default_factory=list)
     allowed_cameras: list[str] = field(default_factory=list)
+    # provider openvino only: device ("" = acceleration.openvino_device), where models are kept
+    # (default <state_dir>/models/vision) and whether a missing model is downloaded on first use.
+    device: str = ""
+    model_dir: str = ""
+    auto_download: bool = True
 
     def allows_camera(self, camera_id: str | None) -> bool:
         if not self.allowed_cameras:
@@ -487,6 +494,8 @@ class Config:
             self.faces.model_dir = str(self.state_dir / "models" / "face")
         if not self.enhance.model_dir:
             self.enhance.model_dir = str(self.state_dir / "models" / "gfpgan")
+        if not self.vision.model_dir:
+            self.vision.model_dir = str(self.state_dir / "models" / "vision")
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_controller()
@@ -840,6 +849,16 @@ class Config:
 
         if isinstance(self.vision.process_past_deadline, str):
             self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
+        if isinstance(self.vision.auto_download, str):
+            self.vision.auto_download = _as_bool(self.vision.auto_download)
+        if str(self.vision.provider or "").strip().lower() == "openvino":
+            from .vlm_openvino import normalize_openvino_model
+
+            self.vision.provider = "openvino"
+            self.vision.model = normalize_openvino_model(self.vision.model, ollama_default=DEFAULT_VISION_MODEL)
+            self.vision.device = str(self.vision.device or "").strip()
+            # One local model runs one caption at a time; more would only queue on the GPU.
+            self.vision.max_concurrency = 1
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
         object_types = self.vision.caption_object_types
@@ -1062,6 +1081,9 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_PROVIDER", cfg.vision, "provider", str),
         ("VISION_BASE_URL", cfg.vision, "base_url", str),
         ("VISION_MODEL", cfg.vision, "model", str),
+        ("VISION_DEVICE", cfg.vision, "device", str),
+        ("VISION_MODEL_DIR", cfg.vision, "model_dir", str),
+        ("VISION_AUTO_DOWNLOAD", cfg.vision, "auto_download", _as_bool),
         ("VISION_LANGUAGE", cfg.vision, "language", str),
         ("VISION_API_KEY", cfg.vision, "api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),

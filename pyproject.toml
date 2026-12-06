@@ -48,6 +48,8 @@ coreai = [
 openvino = [
     "onnxruntime-openvino>=1.21.0",
     "openvino>=2025.0.0",
+    # vision.provider: openvino (built-in Qwen3-VL caption model); pulls a matching openvino
+    "openvino-genai>=2026.0.0",
 ]
 
 [project.scripts]
@@ -66,7 +68,7 @@ version = { attr = "keystone.brand.APP_VERSION" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-keystone = ["data/*.txt", "data/*.sql", "ui/*.html"]
+keystone = ["data/*.txt", "data/*.sql", "data/*.json", "ui/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

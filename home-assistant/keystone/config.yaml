@@ -30,7 +30,7 @@ schema:
   controller_ip: str
   memory_profile: list(full|balanced|lite)
   embeddings_model: list(openai-vit-l-14|laion-vit-l-14)
-  vision_provider: list(ollama|openai-compatible|openai|anthropic|disabled)
+  vision_provider: list(ollama|openai-compatible|openai|anthropic|openvino|disabled)
   vision_base_url: url?
   vision_model: str?
   vision_api_key: password?

@@ -8,6 +8,7 @@ import type {
   KeystoneStatus,
   PairedCamera,
   PlateRead,
+  VisionLocalStatus,
   WorkerStatus,
 } from "@/lib/types"
 
@@ -178,6 +179,7 @@ const MODEL_LABELS: Record<string, string> = {
   faceEnhancer: "Face enhancer",
   sttEncoder: "Whisper encoder",
   sttDecoder: "Whisper decoder",
+  visionCaptioner: "Caption model",
 }
 
 /** Providers only used when selected explicitly (acceleration.provider), as shown by providerLabel. */
@@ -751,10 +753,49 @@ export function deriveServices(
   const layout = str(vis.frameLayout || vis.layout) || (num(vis.maxFrames) > 0 ? `${num(vis.maxFrames)}-frame` : "")
   const streak = captionFailureStreak(wrk)
   const authError = errorText(vis.lastError)
-  const visionFailing = vis.ready === false || streak >= JOB_FAILING_AFTER
+  const local = vis.local ? obj<VisionLocalStatus>(vis.local) : undefined
+  const localState = str(local?.state)
+  // The built-in model downloading or compiling is progress, not a failure.
+  const localStarting = Boolean(local) && ["idle", "downloading", "loading"].includes(localState)
+  const visionFailing = !localStarting && (vis.ready === false || streak >= JOB_FAILING_AFTER)
   const legacyProtect = isPre74Protect(ctrl.protectVersion)
   const protectAiSummaryOff =
     vOn && (vis.protectAiSummary === false || ctrl.protectAiSettings?.aiSummary === false)
+  const localDevice = str(local?.device).toUpperCase()
+  const localFellBack = Boolean(local?.fallbackReason) && localDevice === "CPU"
+  const localChip: Chip = {
+    label: localDevice ? `OpenVINO · ${localDevice}` : "OpenVINO",
+    tone: localFellBack ? "warn" : localDevice && localDevice !== "CPU" ? "info" : "neutral",
+    ...(local?.fallbackReason
+      ? { title: `Requested ${str(local.requestedDevice)}: ${str(local.fallbackReason)}` }
+      : {}),
+  }
+  const localSub =
+    localState === "ready"
+      ? local?.repo ? `int4 · ${fmtBytes(local.sizeBytes)}` : "Local folder"
+      : localState === "downloading"
+        ? "Downloading model"
+        : localState === "loading"
+          ? "Compiling for the device"
+          : localState === "failed"
+            ? "Failed to load"
+            : "Loads on first caption"
+  const localRows: Row[] = local
+    ? [
+        ...(local.loadSeconds != null
+          ? [{ label: "Load time", value: fmtLatency(num(local.loadSeconds) * 1000) }]
+          : []),
+        ...(local.revision ? [{ label: "Revision", value: str(local.revision), title: str(local.repo) }] : []),
+      ]
+    : []
+  const localProgress: ServiceView["progress"] =
+    localState === "downloading" && num(local?.sizeBytes) > 0
+      ? {
+          label: "Downloading caption model",
+          detail: `${fmtBytes(local?.downloadedBytes ?? 0)} of ${fmtBytes(local?.sizeBytes)}`,
+          pct: Math.min(100, Math.round((num(local?.downloadedBytes) / num(local?.sizeBytes)) * 100)),
+        }
+      : undefined
   const vision: ServiceView = {
     id: "vision",
     title: "Vision captions",
@@ -762,22 +803,25 @@ export function deriveServices(
       ? { tone: "off" as const, state: "Disabled" }
       : visionFailing
         ? { tone: "error" as const, state: "Failing" }
-        : wActive > 0
+        : localState === "downloading" || localState === "loading"
+          ? { tone: "info" as const, state: localState === "downloading" ? "Downloading" : "Loading" }
+          : wActive > 0
           ? { tone: "info" as const, state: "Running" }
           : { tone: "ok" as const, state: "Ready" }),
     ...(vOn && authError
-      ? { error: authError, errorLabel: "Vision backend error" }
+      ? { error: authError, errorLabel: local ? "Caption model error" : "Vision backend error" }
       : vOn && streak > 0 && str(wrk.captionLastError)
         ? {
             error: str(wrk.captionLastError),
             errorLabel: visionFailing ? `${streak} caption jobs failed in a row` : "Last caption job failed",
           }
         : {}),
-    headline: vOn ? vModel : undefined,
-    headlineMono: true,
+    headline: vOn ? (local ? str(local.label) || vModel : vModel) : undefined,
+    headlineSub: vOn && local ? localSub : undefined,
+    headlineMono: !local,
     chips: vOn
       ? [
-          { label: vProvider, tone: "neutral" },
+          local ? localChip : { label: vProvider, tone: "neutral" as const },
           ...(layout ? [{ label: layout, tone: "info" as const }] : []),
           ...(protectAiSummaryOff
             ? [
@@ -792,7 +836,10 @@ export function deriveServices(
             : []),
         ]
       : [],
-    rows: vOn ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }] : [],
+    rows: vOn
+      ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }, ...localRows]
+      : [],
+    progress: vOn ? localProgress : undefined,
     stats: vOn
       ? [
           { label: "Active", value: fmtInt(wActive), tone: wActive > 0 ? "info" : undefined },
@@ -801,7 +848,7 @@ export function deriveServices(
           { label: "Failed", value: fmtInt(wFailed), tone: wFailed > 0 ? "error" : undefined },
         ]
       : undefined,
-    disabledHint: vOn ? undefined : "vision.provider, base_url, model",
+    disabledHint: vOn ? undefined : "vision.provider, base_url, model (or provider: openvino)",
     raw: { ...vis, worker: wrk },
   }
 
@@ -1018,6 +1065,7 @@ export function deriveServices(
 /** Which ONNX session labels (by prefix) belong to each service. */
 export const SERVICE_MODELS: Partial<Record<ServiceId, string[]>> = {
   aiport: ["aiport:"],
+  vision: ["vlm:"],
   search: ["clip:"],
   faces: ["face:"],
   lpr: ["lpr"],

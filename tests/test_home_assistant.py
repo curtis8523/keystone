@@ -210,6 +210,7 @@ def test_each_feature_defaults_on_and_can_be_disabled(option, variable):
         ("openai", "", "gpt-4o", "example-key"),
         ("anthropic", "", "my-model", "example-key"),
         ("disabled", "http://192.0.2.20:11434", "my-model", "example-key"),
+        ("openvino", "", "qwen3-vl-2b", ""),
     ],
 )
 def test_options_map_to_aio_environment(provider, url, model, key):
@@ -238,6 +239,19 @@ def test_options_map_to_aio_environment(provider, url, model, key):
         if key:
             expected["KEYSTONE_VISION_API_KEY"] = key
     assert env == expected
+
+
+def test_openvino_vision_needs_no_endpoint_model_or_key():
+    env = app_environment(
+        {
+            "controller_ip": CONSOLE_IP,
+            "vision_provider": "openvino",
+            "vision_base_url": "http://192.0.2.20:11434",
+            "vision_api_key": "example-key",
+        }
+    )
+    assert env["KEYSTONE_VISION_PROVIDER"] == "openvino"
+    assert not {"KEYSTONE_VISION_BASE_URL", "KEYSTONE_VISION_MODEL", "KEYSTONE_VISION_API_KEY"} & env.keys()
 
 
 @pytest.mark.parametrize(

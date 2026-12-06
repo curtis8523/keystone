@@ -410,8 +410,63 @@ describe("services", () => {
     expect(service("vision", {}, [])).toMatchObject({
       tone: "off",
       state: "Disabled",
-      disabledHint: "vision.provider, base_url, model",
+      disabledHint: "vision.provider, base_url, model (or provider: openvino)",
     })
+  })
+
+  it("shows the built-in OpenVINO caption model, its device and download progress", () => {
+    const base = { provider: "openvino", model: "qwen3-vl-4b", baseUrl: "", frameLayout: "strip" }
+    const local = {
+      model: "qwen3-vl-4b",
+      label: "Qwen3-VL 4B",
+      requestedDevice: "AUTO:GPU,CPU",
+      sizeBytes: 3_110_000_000,
+      repo: "OpenVINO/Qwen3-VL-4B-Instruct-int4-ov",
+      revision: "3ffb805d1a2b",
+    }
+    const downloading = service("vision", {
+      vision: { ...base, ready: false, local: { ...local, state: "downloading", downloadedBytes: 1_555_000_000 } },
+      worker: {},
+    }, [])
+    expect(downloading).toMatchObject({ tone: "info", state: "Downloading", headline: "Qwen3-VL 4B" })
+    expect(downloading.progress).toMatchObject({ label: "Downloading caption model", pct: 50 })
+    expect(downloading.error).toBeUndefined()
+
+    const ready = service("vision", {
+      vision: { ...base, ready: true, local: { ...local, state: "ready", device: "GPU", loadSeconds: 41.2 } },
+      worker: {},
+    }, [])
+    expect(ready).toMatchObject({ tone: "ok", state: "Ready", headlineMono: false })
+    expect(ready.headlineSub).toMatch(/^int4 · /)
+    expect(ready.chips[0]).toMatchObject({ label: "OpenVINO · GPU", tone: "info" })
+    expect(ready.rows.map((r) => r.label)).toEqual(["Latency", "Load time", "Revision"])
+    expect(ready.progress).toBeUndefined()
+
+    const cpu = service("vision", {
+      vision: {
+        ...base,
+        ready: true,
+        local: { ...local, state: "ready", device: "CPU", fallbackReason: "GPU: RuntimeError: out of memory" },
+      },
+      worker: {},
+    }, [])
+    expect(cpu.chips[0]).toMatchObject({ label: "OpenVINO · CPU", tone: "warn" })
+    expect(cpu.chips[0].title).toContain("Requested AUTO:GPU,CPU: GPU: RuntimeError")
+
+    const error = "RuntimeError: qwen3-vl-4b: config.json is missing and vision.auto_download is off"
+    const failed = service("vision", {
+      vision: { ...base, ready: false, lastError: error, local: { ...local, state: "failed", lastError: error } },
+      worker: {},
+    }, [])
+    expect(failed).toMatchObject({ tone: "error", state: "Failing", error, errorLabel: "Caption model error" })
+  })
+
+  it("puts the caption model's run health on the vision card", () => {
+    const inference = {
+      "vlm:qwen3-vl-2b": { runs: 4, failures: 0 },
+      "clip:vision": { runs: 9, failures: 0 },
+    } as unknown as KeystoneStatus["inference"]
+    expect(modelsFor("vision", inference).map(([label]) => label)).toEqual(["vlm:qwen3-vl-2b"])
   })
 
   it("shows the last Protect Face Recognition setting separately from model readiness", () => {

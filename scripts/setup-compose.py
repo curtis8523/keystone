@@ -34,7 +34,7 @@ DRI_DIR = Path("/dev/dri")
 RAW_BASE_URL = "https://raw.githubusercontent.com/seeARMS/keystone"
 COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
 
-VISION_PROVIDERS = ("ollama", "openai-compatible", "openai", "anthropic", "disabled")
+VISION_PROVIDERS = ("ollama", "openai-compatible", "openai", "anthropic", "openvino", "disabled")
 CLOUD_BASE_URLS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
@@ -43,7 +43,13 @@ DEFAULT_MODELS = {
     "ollama": "qwen3.5:9b",
     "openai": "gpt-4o-mini",
     "anthropic": "claude-haiku-4-5",
+    "openvino": "qwen3-vl-4b",  # built-in model: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b
 }
+OPENVINO_NOTE = (
+    "  The built-in caption model needs the Intel image: start with\n"
+    "  docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d\n"
+    "  (first caption downloads the model, 1.8-5.1 GB, into the state volume)."
+)
 OPTIONAL_FEATURES = (
     (
         "stt",
@@ -281,6 +287,8 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
             )
         if raw_provider == "disabled":
             return VisionChoice(provider="disabled"), False
+        if raw_provider == "openvino":
+            return VisionChoice(provider="openvino", model=model or DEFAULT_MODELS["openvino"]), False
         if raw_provider in CLOUD_BASE_URLS:
             if not api_key:
                 raise SystemExit(
@@ -315,6 +323,7 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
     print("  3) OpenAI API (cloud)")
     print("  4) Anthropic API (cloud)")
     print("  5) Skip for now (Find Anything search still works without descriptions)")
+    print("  Or type openvino for the built-in model on this machine (Intel GPU or CPU, no server).")
     choice, eof = _prompt_line("Vision provider [1-5, default 1]: ")
     if eof:
         return VisionChoice(provider="disabled"), True
@@ -335,6 +344,7 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
         "openai": "openai",
         "4": "anthropic",
         "anthropic": "anthropic",
+        "openvino": "openvino",
         "5": "disabled",
         "skip": "disabled",
         "disabled": "disabled",
@@ -345,6 +355,13 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
         raise SystemExit("Enter 1-5 to choose a vision provider (or 5 to skip descriptions).")
     if provider == "disabled":
         return VisionChoice(provider="disabled"), False
+
+    if provider == "openvino":
+        model, eof = _prompt_line("  Model size [2b / 4b / 8b, default 4b]: ")
+        size = (model or "4b").strip().lower()
+        if size not in {"2b", "4b", "8b"}:
+            raise SystemExit("Enter 2b, 4b or 8b for the built-in model size.")
+        return VisionChoice(provider="openvino", model=f"qwen3-vl-{size}"), eof
 
     if provider == "ollama":
         url, eof = _prompt_line(
@@ -563,6 +580,8 @@ def print_summary(
         mark = "✓" if enabled else "✗"
         note = on_note if enabled else off_note
         print(f"  {mark} {name:<28}({note})")
+    if vision.provider == "openvino":
+        print(OPENVINO_NOTE)
 
     if warn_aiport_port_conflict:
         print("\nWarning: TCP port 443 is already in use on this host.")
