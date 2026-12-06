@@ -505,7 +505,7 @@ OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keyst
   - **8 GB RAM**: recommended if you turn on faces, license plates, speech transcripts, and Enhance Face all at once.
 - **Do I need a GPU?**
   - **Not for search, third-party detections, faces, plates, or transcripts** — those all run well on CPU (and supported models can use [Intel OpenVINO](#optional-intel-gpu--npu-acceleration-openvino--va-api), [NVIDIA CUDA](#nvidia-cuda-with-docker-compose), [AMD MIGraphX](#amd-gpus-migraphx), or [Apple Silicon CoreML](#hardware-acceleration-apple-silicon)).
-  - **Helpful for local event descriptions:** A discrete GPU with 6–12 GB VRAM (e.g. RTX 3060/4060, Intel Arc, or an Apple Silicon Mac with unified memory — see [Mac mini sizing](#mac-mini-sizing-for-local-captions)) writes descriptions in **2–5 seconds** using `qwen3.5:9b` (or `qwen3.5:4b` on 6–8 GB cards). An integrated GPU works too, at about **20–25 seconds** per description. Without a GPU, you can use a hosted OpenAI or Anthropic API or disable descriptions.
+  - **Helpful for local event descriptions:** A discrete GPU with 6–12 GB VRAM (e.g. RTX 3060/4060, Intel Arc, or an Apple Silicon Mac with unified memory — see [Mac mini sizing](#mac-mini-sizing-for-local-captions)) writes descriptions in **2–5 seconds** using `qwen3.5:9b` (or `qwen3.5:4b` on 6–8 GB cards). An integrated GPU works too: about **20–25 seconds** per description through Ollama, or about **5–12 seconds** with the [built-in OpenVINO model](#event-descriptions-ollama-lm-studio-omlx-openai-anthropic) on an Intel iGPU (2B to 8B on an Iris Xe). Without a GPU, you can use a hosted OpenAI or Anthropic API or disable descriptions.
 - **Google Coral:** Not supported. Keystone uses ONNX models that don't fit in Coral's ~8 MB memory, and regular CPUs handle motion-gated detection easily (~6% CPU for seven 1080p cameras on an Intel Core Ultra 5).
 
 ### Memory & speed at a glance
@@ -513,7 +513,7 @@ OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keyst
 | Feature | Memory | Typical speed | Notes |
 | --- | --- | --- | --- |
 | **Base (Find Anything + AI Port detections)** | ~3.5–4.5 GB RAM *(~2 GB with `int8`)* | Instant search; ~6% CPU for 7× 1080p cameras | Runs on CPU |
-| **Event descriptions (vision model)** | 6–12 GB VRAM on your Ollama host *(or cloud API)* | 2–5 s (discrete GPU) / ~24 s (iGPU) | Optional; runs on separate box or cloud |
+| **Event descriptions (vision model)** | 6–12 GB VRAM on your Ollama host *(or cloud API)*; built-in OpenVINO: 1.7–5.1 GB model on disk, ~6 GB RAM for 8B | 2–5 s (discrete GPU) / ~24 s (iGPU, Ollama) / 5–12 s (Intel iGPU, built-in OpenVINO) | Optional; runs on a separate box or cloud, or inside Keystone with `provider: openvino` |
 | **Face recognition** *(optional)* | +0.3–0.5 GB RAM | ~0.1–0.3 s per frame | CPU |
 | **Speech transcripts** *(optional)* | +0.3 GB RAM (`whisper-base`) | < 1 s for a 30 s clip | CPU (`whisper-small` uses ~1 GB) |
 | **License plates** *(optional)* | +0.15 GB RAM | ~50 ms per frame | CPU; shared across AI Key & AI Port |
