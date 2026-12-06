@@ -822,7 +822,10 @@ def test_trigger_object_focus_prompt_and_face_reject_reasons():
     assert "If nobody is visible" in person_hint
     assert build_focus_line(["vehicle"]) == ""
     assert build_focus_line(["person", "vehicle"]) == ""
-    assert "Focus your description on the animal(s)" in build_focus_line(["animal"])
+    animal_hint = build_focus_line(["animal"])
+    assert "Describe the animal(s)" in animal_hint
+    assert "any person with them" in animal_hint
+    assert "ignore stationary background vehicles" in animal_hint
     assert "Focus your description on the package" in build_focus_line(["package"])
 
     # Verify FaceRecognizer aggregates reject_reason counts on FaceEventResult

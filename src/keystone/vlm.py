@@ -152,9 +152,10 @@ def build_focus_line(focus_objects: list[str] | None) -> str:
             "If nobody is visible, describe the scene and omit person tags."
         )
     if "animal" in kinds:
+        # Protect often flags only the animal when someone walks a dog; keep that person in the caption.
         return (
-            "Detected subject: animal. Focus your description on the animal(s) and their action "
-            "rather than stationary background vehicles or objects."
+            "Detected subject: animal. Describe the animal(s) and their action, and also any person "
+            "with them (list person in subjects); ignore stationary background vehicles or objects."
         )
     if "package" in kinds:
         return (
