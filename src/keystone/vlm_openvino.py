@@ -201,6 +201,7 @@ class OpenVinoCaptioner:
         self.downloader: Downloader | None = None
         self.pipeline_factory: Callable[[str, str, dict[str, Any]], Any] | None = None
         self._session: Any = None
+        self._closing = threading.Event()
         self._prepare_lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="keystone-vlm")
 
@@ -213,6 +214,8 @@ class OpenVinoCaptioner:
             await loop.run_in_executor(self._executor, self._load_sync)
 
     def _progress(self, done: int, total: int) -> None:
+        if self._closing.is_set():
+            raise _Cancelled()  # shutdown: stop the download within one chunk instead of finishing gigabytes
         self.download_done, self.download_total = done, total
 
     def _model_path(self) -> Path:
@@ -373,6 +376,7 @@ class OpenVinoCaptioner:
 
     # -- lifecycle and status ------------------------------------------------------------------
     def close(self) -> None:
+        self._closing.set()
         self._session = None
         self._executor.shutdown(wait=False, cancel_futures=True)
 

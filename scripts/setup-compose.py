@@ -45,10 +45,10 @@ DEFAULT_MODELS = {
     "anthropic": "claude-haiku-4-5",
     "openvino": "qwen3-vl-4b",  # built-in model: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b
 }
+INTEL_COMPOSE_FILE = "docker-compose.intel.yml"
 OPENVINO_NOTE = (
-    "  The built-in caption model needs the Intel image: start with\n"
-    "  docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d\n"
-    "  (first caption downloads the model, 1.8-5.1 GB, into the state volume)."
+    f"  The built-in caption model runs in the Intel image ({INTEL_COMPOSE_FILE}); the first caption\n"
+    "  downloads the model (1.8-5.1 GB) into the state volume."
 )
 OPTIONAL_FEATURES = (
     (
@@ -597,7 +597,7 @@ def print_summary(
         intel.append("Speech-to-Text")
 
     print("\nNext steps:")
-    print(f"  1. Start Keystone: {compose_cmd} up -d")
+    print(f"  1. Start Keystone: {start_command(compose_cmd, vision.provider)}")
     print('  2. In UniFi Protect → UniFi Devices, adopt the AI Key "keystone" (ubnt / ubnt).')
     if features.get("aiport"):
         print("     Also adopt the AI Port and pair your ONVIF / legacy UniFi cameras to it.")
@@ -629,6 +629,13 @@ def print_summary(
         print(f"  {step}. Status dashboard: http://<host-ip>:{web_port} (exposed on LAN without login).")
     else:
         print(f"  {step}. Status dashboard: http://{host_disp}:{web_port} (no login).")
+
+
+def start_command(compose_cmd: str, vision_provider: str | None) -> str:
+    """The `up` command; the built-in OpenVINO model needs the Intel override."""
+    if vision_provider == "openvino":
+        return f"{compose_cmd} -f docker-compose.yml -f {INTEL_COMPOSE_FILE} up -d"
+    return f"{compose_cmd} up -d"
 
 
 def main(target: Path | None = None) -> None:
@@ -699,6 +706,15 @@ def main(target: Path | None = None) -> None:
         if compose_file.is_symlink() or compose_file.exists():
             raise SystemExit(f"Setup requires a regular local path for {compose_file.name}.")
         create_file(compose_file, fetch_repo_file("docker-compose.yml"), mode=0o644)
+    vision_provider = (
+        created[0].provider if created is not None
+        else get_yaml_field(config.read_text(encoding="utf-8"), "vision", "provider")
+    )
+    intel_file = work_dir / INTEL_COMPOSE_FILE
+    if vision_provider == "openvino" and not intel_file.is_file():
+        if intel_file.is_symlink() or intel_file.exists():
+            raise SystemExit(f"Setup requires a regular local path for {INTEL_COMPOSE_FILE}.")
+        create_file(intel_file, fetch_repo_file(INTEL_COMPOSE_FILE), mode=0o644)
 
     # The operator edits the config and Keystone reads it. Keystone owns state.
     privileged = [] if os.geteuid() == 0 else ["sudo"]
@@ -722,7 +738,7 @@ def main(target: Path | None = None) -> None:
             warn_aiport_port_conflict=bool(features.get("aiport")) and tcp_port_in_use(443),
         )
     else:
-        print(f"Existing config.yaml kept. Run {compose_cmd} up -d to start Keystone.")
+        print(f"Existing config.yaml kept. Run {start_command(compose_cmd, vision_provider)} to start Keystone.")
 
 
 if __name__ == "__main__":

@@ -216,11 +216,27 @@ def test_compose_setup_rejects_invalid_vision_inputs(setup_compose, tmp_path, mo
 
 
 def test_compose_setup_builtin_openvino_model(setup_compose, tmp_path, monkeypatch, capsys):
+    fetched: list[str] = []
+    monkeypatch.setattr(
+        setup_compose, "fetch_repo_file", lambda rel: fetched.append(rel) or (REPO / rel).read_text(encoding="utf-8")
+    )
+    monkeypatch.setattr(setup_compose, "docker_compose_cmd", lambda environ: "sudo docker compose")
     monkeypatch.setattr("builtins.input", Mock(side_effect=[CONTROLLER, "openvino", "2B", "", "", "", "", "", ""]))
     setup_compose.main()
     config = load_config(tmp_path / "config.yaml")
     assert (config.vision.provider, config.vision.model) == ("openvino", "qwen3-vl-2b")
-    assert "docker-compose.intel.yml" in capsys.readouterr().out
+    # Standalone setup fetches the Intel override, and the start step uses the chosen compose command.
+    assert fetched == ["docker-compose.intel.yml"]
+    assert (tmp_path / "docker-compose.intel.yml").read_text(encoding="utf-8") == (
+        REPO / "docker-compose.intel.yml"
+    ).read_text(encoding="utf-8")
+    start = "sudo docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d"
+    assert f"Start Keystone: {start}" in capsys.readouterr().out
+
+    setup_compose.main()  # rerun with the config kept: same start command, nothing fetched again
+    assert f"Run {start} to start Keystone." in capsys.readouterr().out
+    assert fetched == ["docker-compose.intel.yml"]
+    (tmp_path / "docker-compose.intel.yml").unlink()
 
     (tmp_path / "config.yaml").unlink()
     with monkeypatch.context() as setup_vars:
@@ -713,6 +729,61 @@ def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):
         "pip uninstall -y openvino openvino-telemetry openvino-genai openvino-tokenizers",
         f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]",
     ]
+
+
+@pytest.mark.parametrize("mode", ["", "cpu"])
+def test_native_upgrade_keeps_openvino_for_the_builtin_caption_model(tmp_path, mode):
+    """An upgrade keeps config.yaml, so its vision.provider must still pull in the OpenVINO packages."""
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    _, start, tail = installer.partition('\n[ -x "$VENV/bin/python" ]')
+    body, end, _ = tail.partition("\n# Read settings back through Keystone's own loader")
+    assert start and end
+    venv = _make_fake_venv(tmp_path)
+    pip = venv / "bin/pip"
+    pip.write_text(
+        '#!/bin/sh\n[ "$1" = show ] && exit 1\n'
+        'if [ "$1" = wheel ]; then touch "$5/keystone-test.whl"; fi\n'
+        'printf "pip %s\\n" "$*" >>"$TRACE"\n',
+        encoding="utf-8",
+    )
+    pip.chmod(0o755)
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(f'controller:\n  host: "{CONTROLLER}"\nvision:\n  provider: openvino\n', encoding="utf-8")
+    trace = tmp_path / "trace"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+uname() { echo "Linux x86_64"; }
+ask() { die "Unexpected prompt"; }
+keystone_intel_render_node() { return 1; }
+apt-cache() {
+    if [ "$2" = libze-intel-gpu1 ]; then echo "  Candidate: (none)"
+    else echo "  Candidate: 1"; fi
+}
+apt-get() { printf 'apt-get %s\n' "$*" >>"$TRACE"; }
+getent() { [ "$1" = group ]; }
+install() { mkdir -p "${@: -1}"; }
+runuser() { shift 3; "$@"; }
+usermod() { printf 'usermod %s\n' "$*" >>"$TRACE"; }
+''' + start + body],
+        env={
+            **os.environ,
+            **({"KEYSTONE_ACCEL": mode} if mode else {}),
+            "TRACE": str(trace),
+            "VENV": str(venv),
+            "SRC_DIR": str(REPO),
+            "CONFIG": str(config_path),
+            "STATE_DIR": str(tmp_path / "state"),
+        },
+        capture_output=True,
+        text=True,
+    )
+    if mode == "cpu":
+        assert result.returncode != 0
+        assert "vision.provider openvino needs the OpenVINO packages" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        installs = [line for line in trace.read_text(encoding="utf-8").splitlines() if "--force-reinstall" in line]
+        assert installs and "openvino-genai" in installs[0]
 
 
 def test_disable_openvino_telemetry_ignores_symlinks(tmp_path):

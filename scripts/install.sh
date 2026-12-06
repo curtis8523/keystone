@@ -96,7 +96,7 @@ keystone_resolve_accel() {
   if [ "${vision_provider:-}" = openvino ]; then
     # The built-in caption model runs on OpenVINO GenAI (GPU when present, else CPU).
     [ "$requested" != cpu ] ||
-      die "KEYSTONE_VISION_PROVIDER=openvino needs the OpenVINO packages; use KEYSTONE_ACCEL=intel (it also runs on CPU)."
+      die "vision.provider openvino needs the OpenVINO packages; use KEYSTONE_ACCEL=intel (it also runs on CPU)."
     requested=intel
   fi
   case "$requested" in
@@ -723,6 +723,16 @@ fi
 if [ ! -f "$CONFIG" ]; then
   keystone_collect_setup "$VENV/bin/python" "$has_openvino" "$has_cuda"
 else
+  # An upgrade keeps config.yaml: its vision.provider decides whether the OpenVINO packages stay.
+  vision_provider=$(KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -I -c '
+import os, yaml
+try:
+    with open(os.environ["KEYSTONE_CONFIG"], encoding="utf-8") as file:
+        vision = (yaml.safe_load(file) or {}).get("vision") or {}
+    print(str(vision.get("provider") or "").strip().lower())
+except Exception:
+    pass
+' 2>/dev/null) || vision_provider=""
   keystone_resolve_accel 0 "$has_openvino" "$has_cuda"
 fi
 if [ "$accel_mode" = intel ]; then

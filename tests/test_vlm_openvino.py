@@ -241,6 +241,23 @@ def test_ensure_model_downloads_verifies_and_skips_next_time(tmp_path: Path, tin
     assert fetched == ["sub/weights.bin"]
 
 
+def test_close_stops_a_model_download_in_progress(tmp_path: Path, tiny_model: dict[str, bytes]):
+    cap = OpenVinoCaptioner(VisionConfig(provider="openvino", model="tiny", model_dir=str(tmp_path)))
+    fetched: list[str] = []
+
+    def downloader(url: str, dest: Path, sha: str, advance) -> None:
+        fetched.append(url)
+        advance(1)
+        cap.close()  # shutdown arrives mid-download
+        advance(1)
+
+    cap.downloader = downloader
+    cap._load_sync()
+    assert len(fetched) == 1  # the next file was never started
+    assert cap.state == "failed" and "_Cancelled" in (cap.last_error or "")
+    assert not (tmp_path / "tiny" / ".keystone-verified").exists()
+
+
 def test_ensure_model_rejects_a_bad_hash_and_respects_auto_download(tmp_path: Path, tiny_model: dict[str, bytes]):
     def evil(url: str, dest: Path, sha: str, advance) -> None:
         data = b"tampered"
