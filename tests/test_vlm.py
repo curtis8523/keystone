@@ -285,6 +285,9 @@ def test_compact_prompt_rules_and_schema_compatibility():
         # Named makes, including possessives and multi-word values, survive.
         ("A red Tesla's door opens.", ["red", "tesla", "car"], "Tesla", ["red", "tesla", "car"], "Tesla"),
         ("Silver Ford pickup pulls out.", ["ford", "pickup"], "Ford F-150", ["ford", "pickup"], "Ford F-150"),
+        # A short name in the sentence grounds the full name, and the reverse.
+        ("A Chevy truck drives past.", ["chevy", "chevrolet"], "Chevrolet", ["chevy", "chevrolet"], "Chevrolet"),
+        ("A white Volkswagen van parks.", ["vw", "volkswagen"], "VW", ["vw", "volkswagen"], "VW"),
         # Only makes need support: other tags and unlisted words are left alone.
         ("A van parks.", ["white", "delivery", "ups"], None, ["white", "delivery", "ups"], None),
         # An unrecognised make is still checked against the sentence.

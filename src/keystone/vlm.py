@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, VisionConfig
-from .taxonomy import VEHICLE_MAKES
+from .taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES
 from .text_utils import tokenize_words
 
 if TYPE_CHECKING:
@@ -276,11 +276,15 @@ def _ground_vehicle_makes(
     Small models fill tags and vehicle_make with plausible brands for unbadged cars
     (a "ford" tag on "A blue car drives past"). The sentence is the model's committed claim.
     """
-    named = set(tokenize_words(description))
-    make = attrs.get("vehicle_make", "")
-    if named.isdisjoint(tokenize_words(make)):
+    named = _make_words(description)
+    if named.isdisjoint(_make_words(attrs.get("vehicle_make", ""))):
         attrs = {k: v for k, v in attrs.items() if k != "vehicle_make"}
-    return [t for t in tags if set(tokenize_words(t)) & VEHICLE_MAKES <= named], attrs
+    return [t for t in tags if _make_words(t) & VEHICLE_MAKES <= named], attrs
+
+
+def _make_words(text: str) -> set[str]:
+    """Words of ``text`` with make aliases spelled out, so "Chevy" grounds "chevrolet"."""
+    return {VEHICLE_MAKE_ALIASES.get(word, word) for word in tokenize_words(text)}
 
 
 def parse_vision_output(raw_text: str) -> VisionResult:
