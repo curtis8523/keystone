@@ -290,8 +290,15 @@ def test_compact_prompt_rules_and_schema_compatibility():
         ("A white Volkswagen van parks.", ["vw", "volkswagen"], "VW", ["vw", "volkswagen"], "VW"),
         # Only makes need support: other tags and unlisted words are left alone.
         ("A van parks.", ["white", "delivery", "ups"], None, ["white", "delivery", "ups"], None),
-        # An unrecognised make is still checked against the sentence.
-        ("A black sedan waits.", ["sedan"], "Cadillac", ["sedan"], None),
+        # An unrecognised make is still checked against the sentence, and its tag goes with it.
+        ("A black sedan waits.", ["sedan", "cadillac"], "Cadillac", ["sedan"], None),
+        # An unrecognised make must be named in full, not share a word or two.
+        ("A brick wall runs beside a blue car.", ["car", "great wall"], "Great Wall", ["car"], None),
+        ("A blue car passes.", ["car"], "not a blue car", ["car"], None),
+        ("A Great Wall pickup parks.", ["great wall"], "Great Wall", ["great wall"], "Great Wall"),
+        # Accents fold, so "Škoda" names "Skoda" and the reverse.
+        ("A white Škoda parks.", ["skoda"], "Skoda", ["skoda"], "Skoda"),
+        ("A Citroen van parks.", ["citroën"], "Citroën", ["citroën"], "Citroën"),
         # A body type shared with the sentence doesn't support the make in front of it.
         ("A silver SUV passes.", ["suv"], "Ford SUV", ["suv"], None),
         ("A silver SUV passes.", ["suv"], "Polestar SUV", ["suv"], None),
@@ -304,6 +311,42 @@ def test_parse_drops_vehicle_makes_the_description_does_not_name(description, ta
     assert result.tags == kept_tags
     assert result.attributes.get("vehicle_make") == kept_make
     assert result.attributes["vehicle_color"] == "blue"
+
+
+@pytest.mark.parametrize(
+    ("description", "english", "kept_tags", "kept_make"),
+    [
+        # A localized description has no English words to check makes against; neither has an empty one.
+        ("青い車が通り過ぎる。", False, ["ford", "car"], "Ford"),
+        ("", True, ["ford", "car"], "Ford"),
+        # Checked as English, it names no make.
+        ("青い車が通り過ぎる。", True, ["car"], None),
+    ],
+)
+def test_parse_keeps_makes_it_cannot_check(description, english, kept_tags, kept_make):
+    answer = {"description": description, "tags": ["ford", "car"], "attributes": {"vehicle_make": "Ford"}}
+    result = parse_vision_output(json.dumps(answer), description_is_english=english)
+
+    assert result.tags == kept_tags
+    assert result.attributes.get("vehicle_make") == kept_make
+
+
+def test_parse_keeps_make_words_without_a_vehicle():
+    answer = {"description": "A sheep grazes.", "tags": ["ram", "sheep"], "subjects": ["animal"]}
+    assert parse_vision_output(json.dumps(answer)).tags == ["ram", "sheep"]
+
+
+async def test_describe_keeps_makes_beside_a_localized_description(monkeypatch: pytest.MonkeyPatch):
+    async def fake_ollama(self: VisionClient, *_args: Any, **_kwargs: Any) -> str:
+        return json.dumps(
+            {"description": "白いトヨタが駐車する。", "tags": ["toyota"], "attributes": {"vehicle_make": "Toyota"}}
+        )
+
+    monkeypatch.setattr(VisionClient, "_call_ollama", fake_ollama)
+    result = await VisionClient(VisionConfig(language="Japanese")).describe([_jpeg((32, 32), (0, 0, 0))])
+
+    assert result.tags == ["toyota"]
+    assert result.attributes["vehicle_make"] == "Toyota"
 
 
 @pytest.mark.parametrize(

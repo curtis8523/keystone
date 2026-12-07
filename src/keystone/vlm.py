@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .brand import USER_AGENT
 from .config import AccelerationConfig, VisionConfig
 from .taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES, VEHICLE_TYPE_WORDS
-from .text_utils import tokenize_words
+from .text_utils import contains_token_sequence, fold_accents, tokenize_words
 
 if TYPE_CHECKING:
     from .vlm_openvino import OpenVinoCaptioner
@@ -269,30 +269,52 @@ def _strip_think_and_fences(text: str) -> str:
 
 
 def _ground_vehicle_makes(
-    description: str, tags: list[str], attrs: dict[str, str]
+    description: str, tags: list[str], attrs: dict[str, str], subjects: list[str] | None
 ) -> tuple[list[str], dict[str, str]]:
-    """Drop vehicle makes the description doesn't name, from tags and ``vehicle_make``.
+    """Drop vehicle makes the English description doesn't name, from tags and ``vehicle_make``.
 
     Small models fill tags and vehicle_make with plausible brands for unbadged cars
     (a "ford" tag on "A blue car drives past"). The sentence is the model's committed claim.
     """
-    named = _make_words(description)
-    # A known make must itself be named; a shared body type ("Ford SUV" on "silver SUV") is no support.
-    make = _make_words(attrs.get("vehicle_make", "")) - VEHICLE_TYPE_WORDS
-    known = make & VEHICLE_MAKES
-    supported = known <= named if known else bool(make & named)
+    words = _make_words(description)
+    named = set(words)
+    tag_words = [set(_make_words(tag)) for tag in tags]
+    vehicle_seen = (
+        "vehicle" in (subjects or ())
+        or any(key.startswith("vehicle_") for key in attrs)
+        or not VEHICLE_TYPE_WORDS.isdisjoint(named.union(*tag_words))
+    )
+    if not vehicle_seen:  # "ram" on a sheep is not a make
+        return tags, attrs
+    # A shared body type ("Ford SUV" on "silver SUV") is no support.
+    make = _without_types(_make_words(attrs.get("vehicle_make", "")))
+    if known := set(make) & VEHICLE_MAKES:
+        supported = known <= named  # A known make must itself be named.
+    else:  # An unlisted make must be named in full: "Great Wall", not a brick wall.
+        supported = contains_token_sequence(_without_types(words), make)
     if not supported:
         attrs = {k: v for k, v in attrs.items() if k != "vehicle_make"}
-    return [t for t in tags if _make_words(t) & VEHICLE_MAKES <= named], attrs
+    # A rejected unlisted make takes its tags too: "cadillac" is not in VEHICLE_MAKES.
+    unnamed = set() if supported or known else set(make) - named
+    return [
+        tag for tag, ws in zip(tags, tag_words, strict=True) if ws & VEHICLE_MAKES <= named and ws.isdisjoint(unnamed)
+    ], attrs
 
 
-def _make_words(text: str) -> set[str]:
-    """Words of ``text`` with make aliases spelled out, so "Chevy" grounds "chevrolet"."""
-    return {VEHICLE_MAKE_ALIASES.get(word, word) for word in tokenize_words(text)}
+def _make_words(text: str) -> list[str]:
+    """Words of ``text``, accents folded and make aliases spelled out ("Chevy" is "chevrolet")."""
+    return [VEHICLE_MAKE_ALIASES.get(word, word) for word in tokenize_words(fold_accents(text))]
 
 
-def parse_vision_output(raw_text: str) -> VisionResult:
-    """Parse structured JSON from VLM output, tolerating fenced JSON or plain text."""
+def _without_types(words: list[str]) -> list[str]:
+    return [word for word in words if word not in VEHICLE_TYPE_WORDS]
+
+
+def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -> VisionResult:
+    """Parse structured JSON from VLM output, tolerating fenced JSON or plain text.
+
+    Vehicle makes are checked against the description only when it is English.
+    """
     raw = (raw_text or "").strip()
     if not raw:
         raise ValueError("Vision model returned empty output")
@@ -350,7 +372,6 @@ def parse_vision_output(raw_text: str) -> VisionResult:
         if isinstance(raw_attrs, dict)
         else {}
     )
-    tags, attrs = _ground_vehicle_makes(desc, tags, attrs)
     raw_subjects = parsed.get("subjects")
     subjects: list[str] | None = None
     if isinstance(raw_subjects, list):
@@ -388,6 +409,8 @@ def parse_vision_output(raw_text: str) -> VisionResult:
         norm_interaction = raw_interaction.strip().lower()
         if norm_interaction in _VEHICLE_INTERACTION_SET:
             vehicle_interaction = norm_interaction
+    if desc and description_is_english:
+        tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
     return VisionResult(
@@ -727,7 +750,9 @@ class VisionClient:
         else:
             raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
 
-        return parse_vision_output(raw_text)
+        return parse_vision_output(
+            raw_text, description_is_english=not self.config.localized_description_language
+        )
 
     async def _call_ollama(
         self,
