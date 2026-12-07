@@ -52,7 +52,7 @@ class _FakeVision:
     enabled = True
 
     def __init__(self) -> None:
-        self.calls: list[tuple[int, bool, list[float] | None, str]] = []
+        self.calls: list[tuple[int, bool, list[float] | None, str, list[str] | None]] = []
 
     async def describe(
         self,
@@ -63,11 +63,12 @@ class _FakeVision:
         hint="",
         summary_only=False,
         people=None,
+        vehicles=None,
         focus_objects=None,
     ):
         assert len(images) >= 1
         assert images[0].startswith(b"\xff\xd8\xff")
-        self.calls.append((len(images), summary_only, frame_offsets_s, hint))
+        self.calls.append((len(images), summary_only, frame_offsets_s, hint, vehicles))
         return VisionResult(
             description="Red Tesla Model Y parked in the driveway.",
             tags=[] if summary_only else ["red", "tesla", "suv", "driveway"],
@@ -326,6 +327,7 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
         assert ram["keyMomentsTags"][0]["keyMomentMs"] == 1500
         assert runtime.vision.calls[0][0] == 3
         assert runtime.vision.calls[0][1] is False
+        assert runtime.vision.calls[0][4] == []
         assert "Camera layout (Yard): House on the left; uphill driveway exits toward the gate." in runtime.vision.calls[0][3]
         assert len(ram["thumbnailTags"]) == 1
         assert ram["thumbnailTags"][0]["trackerID"] == 42

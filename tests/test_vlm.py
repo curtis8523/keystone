@@ -25,6 +25,7 @@ from keystone.vlm import (
     NAME_RULES,
     VisionClient,
     _openai_chat_urls,
+    build_vehicles_line,
     make_frame_strip,
     normalize_frame_layout,
     parse_vision_output,
@@ -203,6 +204,7 @@ def test_compact_prompt_rules_and_schema_compatibility():
     # Preserves NAME_RULES verbatim and core accuracy/motion rules
     assert NAME_RULES.strip() in DEFAULT_SYSTEM_PROMPT
     assert NAME_RULES.strip() in _SUMMARY_SYSTEM_PROMPT
+    assert all("Alex" not in prompt for prompt in (NAME_RULES, DEFAULT_SYSTEM_PROMPT, _SUMMARY_SYSTEM_PROMPT))
     assert "chronological frames" in DEFAULT_SYSTEM_PROMPT
     assert "Model Y" not in DEFAULT_SYSTEM_PROMPT
     assert "compact single-line JSON" in DEFAULT_SYSTEM_PROMPT
@@ -489,6 +491,57 @@ async def openai_server() -> AsyncIterator[tuple[VisionClient, list[Reply], list
 async def vision_server(request) -> AsyncIterator[tuple[VisionClient, list[Reply], list[dict[str, Any]]]]:
     async with _vision_server(*_SERVERS[request.param]) as server:
         yield server
+
+
+@pytest.mark.parametrize(
+    ("vehicles", "expected"),
+    [
+        (None, ""),
+        ([], ""),
+        (["  ", "\t"], ""),
+        (
+            ["  White   pickup ", " \t ", "Delivery\nvan"],
+            "Known vehicles: White pickup; Delivery van. Use the label naturally for that vehicle only; "
+            "do not name any person unless listed under 'Known people'.",
+        ),
+    ],
+)
+def test_build_vehicles_line(vehicles, expected):
+    assert build_vehicles_line(vehicles) == expected
+
+
+@pytest.mark.parametrize("vision_server", ["ollama"], indirect=True)
+@pytest.mark.parametrize("summary_only", [False, True], ids=["caption", "summary"])
+@pytest.mark.parametrize("people", [None, ["Maya (identified by face recognition)"]], ids=["vehicle-only", "mixed"])
+async def test_vision_keeps_vehicle_labels_separate_from_people(vision_server, summary_only, people):
+    client, _, payloads = vision_server
+    await client.describe(
+        [_jpeg((32, 32), (0, 0, 0))],
+        summary_only=summary_only,
+        people=people,
+        vehicles=["White pickup (vehicle identified by license plate ABC123)"],
+        focus_objects=["person"],
+        hint="Loading bay",
+    )
+
+    lines = payloads[0]["messages"][1]["content"].splitlines()
+    vehicle_line = (
+        "Known vehicles: White pickup (vehicle identified by license plate ABC123). "
+        "Use the label naturally for that vehicle only; do not name any person unless listed under 'Known people'."
+    )
+    assert [line for line in lines if line.startswith("Known vehicles:")] == [vehicle_line]
+    vehicle_index = lines.index(vehicle_line)
+    assert vehicle_index < lines.index("Context: Loading bay")
+    assert lines[vehicle_index + 1].startswith("Check the frames for a possible person")
+    people_lines = [line for line in lines if line.startswith("Known people:")]
+    if people:
+        assert people_lines == [
+            "Known people: Maya (identified by face recognition). Use the name naturally as the subject "
+            "(e.g. 'NAME walks to the door') for that person; do not name anyone else."
+        ]
+        assert lines[vehicle_index - 1] == people_lines[0]
+    else:
+        assert people_lines == []
 
 
 @pytest.mark.parametrize("provider", ["ollama", "openai", "openai-compatible", "anthropic"])

@@ -7,7 +7,7 @@
 [![Latest Keystone release](https://img.shields.io/github/v/release/seeARMS/keystone)](https://github.com/seeARMS/keystone/releases/latest)
 [![CI status on main](https://github.com/seeARMS/keystone/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/seeARMS/keystone/actions/workflows/ci.yml?query=branch%3Amain)
 [![Apache 2.0 license](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
-[![Sponsor Keystone](https://img.shields.io/badge/Sponsor-Keystone-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/seeARMS)
+[![Support Keystone](https://img.shields.io/badge/Support-Keystone-ea4aaa?logo=githubsponsors&logoColor=white)](https://keystone.armstr.ng/support/)
 
 UniFi Protect's best AI features — plain-English search, detailed event descriptions, face and license plate recognition, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras). **Keystone** is free software that takes their place: run it on a computer you already own, and open models do the same jobs on your own network.
 
@@ -108,7 +108,7 @@ On Linux amd64 hosts with an Intel GPU, use the [Intel Compose override](#option
 ```bash
 (
   set -e
-  release=v0.1.9
+  release=v0.1.10
   case "$release" in
     v0.1.[012]) echo "Use the Debian instructions inside an existing container for $release." >&2; exit 1 ;;
   esac
@@ -127,7 +127,7 @@ Keep `KEYSTONE_INSTALL_URL` in this command for tags such as `v0.1.8`, whose wra
 ```bash
 (
   set -e
-  release=v0.1.9
+  release=v0.1.10
   installer=$(mktemp)
   trap 'rm -f "$installer"' EXIT
   curl -fsSL "https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts/install.sh" -o "$installer"
@@ -157,7 +157,7 @@ The Proxmox installer maps the Intel render node and its card node when availabl
 
 In the Unraid web UI, open **Apps**, search for **Keystone**, and click **Install**. [View Keystone in Unraid Community Apps](https://ca.unraid.net/apps/keystone-00kvmzc0p9mclg).
 
-Set **Network Type** to `br0` with a fixed LAN IP. Enter your Protect controller's IP and, if you want event descriptions, configure a vision provider and server URL. Click **Apply**. Keystone stores its data in `/mnt/user/appdata/keystone`. Template fields override the matching settings in `config.yaml`.
+Set **Network Type** to `br0` with a fixed LAN IP. Enter your Protect controller's IP and, if you want event descriptions, configure a vision provider and server URL. Click **Apply**. Keystone stores its data in `/mnt/user/appdata/keystone`. Leave optional fields blank to use the matching values from `config.yaml`. Keystone logs each template override at startup.
 
 The container uses bundled PostgreSQL by default. To connect an existing server, see [Use an existing PostgreSQL server with keystone-aio](#use-an-existing-postgresql-server-with-keystone-aio).
 
@@ -248,7 +248,7 @@ For Find Anything search on Protect 7.3+ without Docker Compose, install Postgre
 
 Open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key**. Initial credentials are `ubnt` / `ubnt` and Protect rotates them automatically on adoption.
 
-The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognition, Enhance Face, Face Recognition and AI Port enabled. Use its [Configuration switches](home-assistant/keystone/DOCS.md#feature-switches) to manage them. The table below shows the defaults for `config.yaml`. Event descriptions require a vision server (Ollama or an API).
+The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognition, Enhance Face, Face Recognition and AI Port enabled, and with backfill of older events off. Use its [Configuration switches](home-assistant/keystone/DOCS.md#feature-switches) to manage them. The table below shows the defaults for `config.yaml`. Event descriptions require a vision server (Ollama or an API).
 
 | Feature | Default | Turn on in `config.yaml` | Turn on in UniFi Protect |
 | --- | --- | --- | --- |
@@ -329,6 +329,8 @@ vision:
 
 For `openai` and `openai-compatible`, a bare host uses `/v1/chat/completions`. Keystone appends `/chat/completions` to an explicitly configured API path and also accepts the full endpoint URL. For older proxy configs such as `/proxy`, a 404 triggers a retry at `/proxy/v1/chat/completions`. Set the full API path (such as `/proxy/v1`) to reach that route directly.
 
+Set `vision.custom_prompt` to replace the built-in event caption prompt, for example to name local carriers. Start with `DEFAULT_SYSTEM_PROMPT` in [`src/keystone/vlm.py`](src/keystone/vlm.py) or the [example configuration](config.example.yaml). Keep the compact single-line JSON instruction and its schema and field instructions for captions and tags, including `subjects`, `vehicle_interaction`, and `attributes`. On-demand AI Summaries use a separate fixed prompt.
+
 To limit automatic event descriptions to specific detections, set `vision.caption_object_types: [person, animal]` or `KEYSTONE_VISION_CAPTION_OBJECT_TYPES=person,animal`. The valid types are `person`, `vehicle`, `animal`, and `package`. The default `[]` allows all events. With a nonempty list, an event qualifies when at least one detected type matches. Keystone skips events with no detected type, along with events whose types are all outside the list. Protect callbacks and configured Find Anything indexing continue for skipped events. On-demand AI Summaries remain available, and skipped events add no cross-camera sightings. The `keystone_captions_skipped_total{reason="object_type"}` counter is available at `/metrics`.
 
 To choose which cameras can send frames to the vision provider, set `vision.allowed_cameras: [cam_driveway_gate, cam_front_door]` or `KEYSTONE_VISION_ALLOWED_CAMERAS=cam_driveway_gate,cam_front_door`. Use each camera's Protect ID, the same key `cameras:` entries use. It appears in the camera's Protect URL and as `cam=` in Keystone's event log lines. A camera's MAC address won't match. Matches ignore case, colons, and hyphens. The default `[]` allows every camera. Keystone continues captioning a camera's events after you turn off AI Summary for that camera in Protect. Use this allowlist to exclude its frames from automatic captions and on-demand AI Summaries, and its sightings from cross-camera context. Unlisted cameras keep their configured Find Anything indexing. With an allowlist set, an AI Summary for an unlisted or unidentified camera returns “AI Summary is turned off for this camera in Keystone.” The `keystone_captions_skipped_total{reason="camera"}` counter tracks these skips.
@@ -360,6 +362,8 @@ aiport:
 Set the camera's main stream to **H.264 (AVC)** before pairing. The virtual AI Port requires H.264 for live view and recordings. If a camera only sends H.265 (HEVC) and `acceleration.ffmpeg_hwaccel` is `auto` or `vaapi` with a usable VA-API render node, Keystone re-encodes the stream to H.264 on the GPU automatically. Otherwise detections can still work while Protect receives no video from the relay. Change the encoding on the camera or in the ONVIF bridge that provides the stream.
 
 Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or older UniFi cameras without smart detections) to it (up to 10 HD cameras), and enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
+
+Protect pairs a camera with an AI Port only if its main stream is at most 3840 pixels wide and 2160 pixels tall. It checks each side separately, so it refuses a 4096×1840 panoramic camera even though that camera has fewer pixels than 4K. Protect sets this limit for every AI Port, including Ubiquiti's own, and Keystone can't change it. Lower the camera's main-stream resolution to pair it.
 
 **Nest and other cloud cameras:** Protect only adds third-party cameras that speak ONVIF. Use [Scrypted](https://scrypted.app) (with its Google Device Access and ONVIF plugins) to expose each Nest camera to Protect as an ONVIF camera, then pair it with Keystone's AI Port like any other third-party camera. UniFi and ONVIF cameras don't need Scrypted.
 
@@ -422,6 +426,12 @@ lpr:
 
 Restart Keystone, then enable **Legacy Camera Enhancement → License Plate Recognition** on G4/G5 cameras (or **License Plate** smart detection on cameras paired to the AI Port). Plates appear under **Known Vehicles** in Protect.
 
+If the dashboard's **License plates** card shows **Off in Protect**, Protect has turned off License Plate Recognition for the AI Key and plates won't appear in Protect. On G4/G5 cameras, check **Legacy Camera Enhancement → License Plate Recognition**. On Protect 7.4, **On Detect Only** may be insufficient. Turn on **All Motion** for at least one camera. Keystone logs a warning when Protect reports that License Plate Recognition is off.
+
+On the AI Key, repeat reads of a plate in the same position on the same camera are excluded from Protect uploads and caption identities. Each repeat refreshes the one-hour cooldown. A plate is reported again when it moves or the cooldown expires. Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` to change the duration in seconds. Set it to `0` to disable suppression.
+
+Plate reads are checked against the plate formats in `lpr.plate_formats` or `KEYSTONE_LPR_PLATE_FORMATS` (`us` by default; `de` is also available, for example `[us, de]`). When a read doesn't fit, one look-alike character such as `0`/`O`, `1`/`I` or `8`/`B` is swapped if other reads or the OCR's alternatives support it. A format applies only to plates the OCR assigns to its country. The German format is complete, so a read that no German plate can have is also fixed without that support when the OCR is confident the plate is German. Reads that are legal plates stay as read: `BA0345` to `BA0789` are valid short-term or red plates (`03` to `07`), so an O misread as 0 there is not corrected.
+
 ### Face recognition & Enhance Face
 
 Both are **off by default**. Turn on whichever you want in `config.yaml`:
@@ -460,6 +470,14 @@ keystone faces sync -c config.yaml --force            # re-embed the whole galle
 keystone faces test -c config.yaml frame.jpg clip.mp4 # test matches and scores
 ```
 
+Use the `keystone` user when running CLI commands on `keystone-aio`.
+
+```bash
+docker exec -u keystone Keystone keystone faces list -c /data/config.yaml
+```
+
+Plain `docker exec` runs as root and can leave root-owned state files. On restart, the container gives those state files back to `keystone`.
+
 - **Conservative by default:** Blurry, distant (`min_face_px: 40`), or side-profile faces are skipped, and a person is only named when their match clears `min_similarity` (`0.45`) and beats the runner-up by `min_margin` (`0.10`). The vision model is never allowed to guess a name.
 - **Cross-camera carryover:** When a person is clearly recognized on one camera, Keystone can carry their name to nearby cameras within 90 seconds if the appearance or companion object (car, dog, package) matches with high confidence and no conflicting face is visible.
 - **G6 cameras:** Keystone's face clusters start separate from G6 cameras' built-in clusters in Protect. Merge the same person's groups once in **Protect → Faces** and later sightings follow automatically.
@@ -470,7 +488,7 @@ keystone faces test -c config.yaml frame.jpg clip.mp4 # test matches and scores
 <details>
 <summary>Backfilling older events (retroactive Find Anything search)</summary>
 
-Off by default so existing installs don't kick off a multi-hour backfill unexpectedly. On Protect 7.3.74+, set `embeddings.retroactive_processing: true` (or `KEYSTONE_EMBEDDINGS_RETROACTIVE=true`) and restart Keystone.
+Off by default so existing installs don't kick off a multi-hour backfill unexpectedly. On Protect 7.3.74+, set `embeddings.retroactive_processing: true` (or `KEYSTONE_EMBEDDINGS_RETROACTIVE=true`) and restart Keystone. In the Home Assistant OS app, turn on [**Backfill older events**](home-assistant/keystone/DOCS.md#backfill-older-events) instead.
 
 - Protect sends historical events in batches and marks each done as Keystone indexes it.
 - Backfill uses a separate queue. Live jobs are dispatched first. On macOS, historical thumbnails are encoded in smaller batches so live jobs and camera analyzers have more frequent opportunities to run.
@@ -580,7 +598,9 @@ acceleration:
 
 Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding regardless of the backend settings. The default is `true`, which allows the configured providers to be used when available. To install the feature before the next versioned release is tagged, set `release=main` in the [Proxmox or Linux install command](#proxmox-lxc-debian-or-ubuntu).
 
-If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls back to CPU automatically. Active providers show up on the status dashboard and in `/api/status`.
+If OpenVINO fails to initialize, Keystone logs a warning and falls back to CPU automatically. When OpenVINO finds no GPU or NPU for an `AUTO` device, models run on ONNX Runtime's CPU provider. `openvino_device: CPU` runs them on OpenVINO's CPU plugin instead, which can use several GB more memory. Active providers show up on the status dashboard and in `/api/status`.
+
+At AI Port startup, Keystone warns and uses software decode if an explicitly requested `vaapi` or `videotoolbox` backend is unavailable. With `ffmpeg_hwaccel: auto`, startup fallback is silent.
 
 <details>
 <summary>Troubleshooting Intel GPU resets (Linux xe driver) & OpenVINO cache</summary>
@@ -719,8 +739,8 @@ By default Keystone starts with the caption budget. If reasoning exhausts it bef
 - **AI Port package detection (`package` / `packageMaincam`)**: Keystone advertises both `package` (`smartDetectTypes`) and `packageMaincam` (`hasPackageZoneSupportForPrimaryLens`) in `features.smartDetect` when `aiport.package_enabled: true` (default). The Apache-2.0 D-FINE Small Objects365 ONNX model (class `21`, `Storage box`) loads lazily on the first scan for a camera where Protect enabled `package`, runs throttled every `aiport.package_scan_interval_seconds` during motion or person/vehicle presence plus `+3s` and `+8s` follow-up scans after a person leaves, filters by Protect's configured package zones and `excludeZones`, optionally checks each 15%-padded candidate crop via zero-shot CLIP cosine margin against parcel vs. porch false-positive prompts (falling back to a stricter D-FINE score floor if CLIP is unavailable), and suppresses already-reported stationary boxes by IoU (1800s TTL, cleared after 3 consecutive absent scans) so each delivered box emits one crisp `EventSmartDetect` arrival event with crop snapshot.
 - **AI Port Smart Audio detection (all 9 `alrm*` classes)**: For paired cameras with audio, Keystone advertises all 9 Protect `AUDIO_TYPES` (`alrmSpeak`, `alrmBark`, `alrmBabyCry`, `alrmSmoke`, `alrmCmonx`, `alrmSiren`, `alrmBurglar`, `alrmCarHorn`, `alrmGlassBreak`) in `features.smartDetect` (Protect derives `smartDetectAudioTypes` from it) and reports `isAudioEventReady`. When Protect enables any `enableAlrm*` flags via `ChangeAudioEventsSettings`, Keystone starts one shared audio-only FFmpeg decoder (16 kHz mono PCM) for that camera. Silero VAD (MIT, shared ONNX session, per-camera RNN state) loads lazily only if `alrmSpeak` is enabled; Google YAMNet (Apache-2.0, shared ONNX session, 0.975 s sliding window / 0.48 s hop) loads lazily for the other 8 audio alarms and also verifies Silero VAD speech candidates on demand (rejecting bird calls, animal vocalizations, and wind while keeping `audio_vad_yamnet_verify: true`). Both feed a per-camera multi-alarm tracker (`AudioEventTracker`) that handles overlapping alarms cleanly and emits full 9-key `EventSmartAudio` `enter` / `moving` / `leave` payloads. Nothing runs while Protect has all audio detections off. Cameras that list an audio track but send no audio back off quietly (30s, then 60s), and FLV ingest retries audio on later reconnects after a transient startup timeout (`aiport.flv_audio_header_timeout`, default `15s`). Tune with `aiport.audio_vad_*` and `aiport.audio_alarms_*`, or disable either with `audio_vad_enabled: false` / `audio_alarms_enabled: false`.
 - **Native Face Recognition (`supportFaceRecognition` / AI Port `face`)**: On the AI Key (G4/G5 cameras), each person event's `recognize-anything` upload carries a `face` part: one track per distinct face (same-event duplicates collapse at cosine ≥ 0.55, keeping the sharpest frame), a 512-value face embedding, a square head-and-shoulders crop, and a link to Protect's person tracker. On the AI Port (paired ONVIF/Nest cameras), Keystone scans head-and-shoulders regions while a person is visible (at most every 1.5 s per camera, stopping once a sharp frontal face is held) and emits `objectType: "face"` tracks in `EventSmartDetect`, linked to the person. Cross-camera identity propagation carries recognized names within `propagation_seconds` when no conflicting local face is visible (`unknown_quality_faces == 0`) via direct multi-view person CLIP matching (`≥ 0.85` fail-safe default) or companion-object/episode continuity with VLM visual corroboration. Webhook/MQTT payloads include `identities` and `people`.
-- **License plate recognition (`supportLicensePlateRecognition` / AI Port `licensePlate`)**: On the AI Key, `recognizeKeyFrames` jobs with `ramType: "videoWithRecognition"` (or `vehicleMeta`) are scanned on up to `lpr.max_frames` vehicle frames decoded at up to 2560px. Keystone adds an `lpr` JSON part (Protect 7.4 `lprInferenceSchema`) plus one JPEG per plate crop to the same `recognize-anything` multipart POST as `ram`. Plate crops use tracker IDs from `920000` up, and `lprAttrs` carries both the plate tracker (`objectType: "licensePlate"`) and Protect's own vehicle tracker (`matchedName`, string-only `namesTopK`, `topKCandidate`), so Protect's `VehicleRecognizer` files the car under `vehicle_LPR-<PLATE>`. On the AI Port, `licensePlate` is advertised in `features.smartDetect`. When Protect enables it in `ChangeSmartDetectSettings`, vehicle tracks are read (at most every 1.5 s per camera while moving, locked at ≥ 0.88) and the `leave` event carries `smartDetectSnapshotName` and `trackerIDAttrMap[vehicle].matchedName`. The YOLOv9 plate detectors from open-image-models are deliberately not used, because they derive from GPL-3.0 YOLOv9 code.
-- **Retroactive processing (`supportRetroactiveProcessing`)**: When `embeddings.retroactive_processing: true`, Protect sends batches of `recognizeKeyFrames` (`ramType: multipleImages`) with stored detection thumbnails. `getTaskQueueInfo` shapes `UI_TASK_NUM` so Protect's batch budget (`50 - UI_TASK_NUM`) matches free retroactive queue slots (`retroactive_max_queued`, default `32`) and pauses whenever live jobs are queued; `UI_AUTO_RAM` always reports the true backlog. Missing/corrupt thumbnails (`404`/`410`) are skipped individually, valid thumbnails run in one batched CLIP forward pass, and the callback always completes so Protect never loops on pruned events.
+- **License plate recognition (`supportLicensePlateRecognition` / AI Port `licensePlate`)**: On the AI Key, `recognizeKeyFrames` jobs with `ramType: "videoWithRecognition"` (or `vehicleMeta`) are scanned on up to `lpr.max_frames` vehicle frames decoded at up to 2560px. Keystone adds an `lpr` JSON part (Protect 7.4 `lprInferenceSchema`) plus one JPEG per plate crop to the same `recognize-anything` multipart POST as `ram`. Plate crops use tracker IDs from `920000` up, and their `objectType: "licensePlate"` entries in `lprAttrs` supply integer `confidence` for the crop tile. Plate text and **Known Vehicles** grouping use the vehicle tracker's `matchedName` when Protect already has a vehicle detection for that tracker, so a parked car in a person event can appear as a plate crop with confidence only. On the AI Port, `licensePlate` is advertised in `features.smartDetect`. When Protect enables it in `ChangeSmartDetectSettings`, vehicle tracks are read (at most every 1.5 s per camera while moving, locked at ≥ 0.88) and the `leave` event carries `smartDetectSnapshotName` and `trackerIDAttrMap[vehicle].matchedName`. The YOLOv9 plate detectors from open-image-models are deliberately not used, because they derive from GPL-3.0 YOLOv9 code.
+- **Retroactive processing (`supportRetroactiveProcessing`)**: When `embeddings.retroactive_processing: true`, Protect sends batches of `recognizeKeyFrames` (`ramType: multipleImages`) with stored detection thumbnails. An idle Keystone reports `UI_TASK_NUM: 0` in `getTaskQueueInfo` and remains eligible for live jobs alongside other idle processors. The default `retroactive_max_queued: 50` holds Protect's full idle batch, and the retroactive queue always reserves at least 50 slots so smaller legacy configs still accept the first idle batch without rejecting jobs. Once retroactive jobs are queued or running, Keystone raises `UI_TASK_NUM` as needed so Protect's next batch (`50 - UI_TASK_NUM`) fits the free slots of `retroactive_max_queued`. Waiting live jobs pause backfill, and `UI_AUTO_RAM` continues to report the actual RAM backlog. Missing/corrupt thumbnails (`404`/`410`) are skipped individually, valid thumbnails run in one batched CLIP forward pass, and the callback always completes so Protect never loops on pruned events.
 
 ### Security defaults
 
@@ -762,6 +782,7 @@ docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
 You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT`) temporarily while adopting; Keystone stops sending unicast discovery packets automatically once all enabled targets are adopted. When `aiport.enabled: true`, the same announce covers both the AI Key and the AI Port — verify both in Protect's UniFi Devices list or Keystone's dashboard/`/api/status`.
 
 **When the Protect console is also the router for Keystone's VLAN** (for example a UDM or UCG), Protect connects to Keystone from the console's address on that VLAN, not from `controller.host`. Keep `controller.host` set to Protect's address and add the console's VLAN address to `controller.trusted_peers` (Keystone logs it as `Rejected /api/adopt from unauthorized peer <IP>`). PostgreSQL needs the same address, or Find Anything returns nothing while adoption and captions work. Rerun `install.sh` or `keystone macos setup`, or restart `keystone-aio`, after changing it.
+To allow Keystone to reach Protect on `7442–7444/TCP` across VLANs, add a rule targeting the **Gateway** zone (**LAN Local** on older UniFi setups) alongside any inter-VLAN rules.
 
 ### Kubernetes & dedicated-IP deployments
 
@@ -846,6 +867,10 @@ python scripts/render_demo_dashboard.py -o /tmp/keystone-demo.html --json web/sr
 ```
 
 </details>
+
+## Support Keystone
+
+Keystone is free, with every feature included. If it's useful to you, you can [leave a tip on Ko-fi](https://ko-fi.com/colinarms) (card, Apple Pay, Google Pay or PayPal, no account needed) or [sponsor it on GitHub](https://github.com/sponsors/seeARMS). Reporting bugs, sending fixes and telling other Protect owners help too; the [support page](https://keystone.armstr.ng/support/) lists them all.
 
 ## License & Acknowledgments
 

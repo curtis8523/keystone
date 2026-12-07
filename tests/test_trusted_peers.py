@@ -12,6 +12,7 @@ import pytest
 import yaml
 from aiohttp.test_utils import make_mocked_request
 
+from keystone import tls
 from keystone.aiport import AiPortService
 from keystone.app import KeystoneRuntime
 from keystone.auth import is_controller_peer
@@ -165,7 +166,7 @@ async def test_trusted_peer_adoption_keeps_controller_host_binding(
         resolve.assert_not_called()
 
 
-def _ai_key_only_config(tmp_path, monkeypatch) -> Config:
+def _ai_key_only_config(tmp_path) -> Config:
     """Config for starting KeystoneRuntime with only the AI Key management listener."""
     cfg = Config(state_dir=tmp_path)
     cfg.controller.host = "192.0.2.10"
@@ -174,6 +175,12 @@ def _ai_key_only_config(tmp_path, monkeypatch) -> Config:
     cfg.vision.provider = "disabled"
     cfg.embeddings.enabled = cfg.faces.enabled = cfg.enhance.enabled = False
     cfg.aiport.enabled = cfg.lpr.enabled = cfg.stt.enabled = cfg.web.enabled = False
+    return cfg
+
+
+@pytest.fixture
+def ai_key_listener_config(tmp_path, monkeypatch):
+    cfg = _ai_key_only_config(tmp_path)
     monkeypatch.setattr(
         "keystone.app.load_or_pin_fingerprint", lambda *_args, **_kwargs: ("0" * 64, None)
     )
@@ -182,8 +189,8 @@ def _ai_key_only_config(tmp_path, monkeypatch) -> Config:
 
 
 @pytest.mark.parametrize("peers", [[], ["198.51.100.1", "2001:db8::/64"]])
-async def test_startup_logs_trusted_peer_warning(tmp_path, monkeypatch, caplog, peers):
-    cfg = _ai_key_only_config(tmp_path, monkeypatch)
+async def test_startup_logs_trusted_peer_warning(ai_key_listener_config, caplog, peers):
+    cfg = ai_key_listener_config
     cfg.controller.trusted_peers = peers
     cfg.device.mgmt_port = 0
     runtime = KeystoneRuntime(cfg)
@@ -205,8 +212,8 @@ async def test_startup_logs_trusted_peer_warning(tmp_path, monkeypatch, caplog, 
         assert not warnings
 
 
-async def test_startup_explains_ai_key_port_conflict(tmp_path, monkeypatch, caplog):
-    cfg = _ai_key_only_config(tmp_path, monkeypatch)
+async def test_startup_explains_ai_key_port_conflict(ai_key_listener_config, caplog):
+    cfg = ai_key_listener_config
     with socket.socket() as other_service:
         other_service.bind(("127.0.0.1", 0))
         other_service.listen()
@@ -222,6 +229,81 @@ async def test_startup_explains_ai_key_port_conflict(tmp_path, monkeypatch, capl
     assert "UniFi Protect always connects to an AI Key on TCP 8080" in message
     assert "Network settings" in message
     assert message in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("host", "endpoint", "error_type", "reason"),
+    [
+        ("192.0.2.10", "192.0.2.10:7442", TimeoutError, "timed out"),
+        ("2001:db8::10", "[2001:db8::10]:7442", ConnectionRefusedError, "connection refused"),
+    ],
+)
+def test_fetch_peer_certificate_explains_network_failure(
+    monkeypatch, host, endpoint, error_type, reason
+):
+    failure = error_type(reason)
+    connect = Mock(side_effect=failure)
+    monkeypatch.setattr(socket, "create_connection", connect)
+
+    expected_type = TimeoutError if error_type is TimeoutError else tls.PeerCertificateError
+    with pytest.raises(expected_type) as exc_info:
+        tls.fetch_peer_certificate_der(host, 7442)
+
+    connect.assert_called_once_with((host, 7442), timeout=10.0)
+    assert str(exc_info.value) == (
+        f"Timed out fetching TLS certificate from {endpoint} ({reason})"
+        if error_type is TimeoutError
+        else f"Could not fetch TLS certificate from {endpoint}: {reason}"
+    )
+    assert exc_info.value.__cause__ is failure
+
+
+@pytest.mark.parametrize("error_type", [TimeoutError, ConnectionRefusedError])
+async def test_startup_explains_control_certificate_failure(
+    tmp_path, monkeypatch, caplog, error_type
+):
+    cfg = _ai_key_only_config(tmp_path)
+    cfg.controller.control_port = 17442
+    failure = error_type("test connection failure")
+    monkeypatch.setattr(socket, "create_connection", Mock(side_effect=failure))
+    runtime = KeystoneRuntime(cfg)
+    expected_type = TimeoutError if error_type is TimeoutError else tls.PeerCertificateError
+    with pytest.raises(expected_type, match="UniFi Protect control TLS certificate") as exc_info:
+        await runtime.start()
+
+    wrapped = exc_info.value.__cause__
+    assert wrapped is not None and wrapped.__cause__ is failure
+    message = str(exc_info.value)
+    assert "192.0.2.10:17442 (test connection failure)" in message
+    assert "controller.host (controller_ip in Home Assistant)" in message
+    assert "firewall rules allow TCP 17442" in message
+    assert "Gateway zone / LAN Local" in message
+    assert ("keystone.app", logging.ERROR, message) in caplog.record_tuples
+
+
+async def test_startup_preserves_control_pin_filesystem_error(tmp_path, caplog):
+    cfg = _ai_key_only_config(tmp_path)
+    cfg.controller.control_fingerprint = "0" * 64
+    pin_path = tmp_path / "controller-control.sha256"
+    pin_path.mkdir()
+    runtime = KeystoneRuntime(cfg)
+
+    with pytest.raises(IsADirectoryError) as exc_info:
+        await runtime.start()
+
+    assert exc_info.value.filename == str(pin_path)
+    assert "UniFi Protect control TLS certificate" not in caplog.text
+
+
+async def test_startup_preserves_missing_control_pin_error(tmp_path, caplog):
+    cfg = _ai_key_only_config(tmp_path)
+    cfg.controller.auto_pin_tls = False
+    runtime = KeystoneRuntime(cfg)
+
+    with pytest.raises(ValueError, match="No pinned TLS fingerprint for control"):
+        await runtime.start()
+
+    assert "UniFi Protect control TLS certificate" not in caplog.text
 
 
 @pytest.fixture
@@ -245,6 +327,8 @@ def run_postgres_script(tmp_path):
     (pgdata / "PG_VERSION").write_text("17\n")
     config = tmp_path / "config.yaml"
     config.touch()
+    state = tmp_path / "state"
+    state.mkdir()
     hba = pgdata / "pg_hba.conf"
     hba.write_text("# existing pg_hba.conf\n")
 
@@ -255,7 +339,7 @@ def run_postgres_script(tmp_path):
                 "PATH": f"{bin_path}{os.pathsep}{os.defpath}",
                 "TEST_PYTHON": sys.executable,
                 "PGDATA": str(pgdata),
-                "KEYSTONE_STATE_DIR": str(tmp_path / "state"),
+                "KEYSTONE_STATE_DIR": str(state),
                 "KEYSTONE_CONFIG": str(config),
                 "KEYSTONE_CONTROLLER_HOST": "192.0.2.10",
                 "KEYSTONE_CONTROLLER_IP": "192.0.2.10",

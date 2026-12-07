@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import os
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -470,6 +471,27 @@ def test_gallery_cache_reuses_embeddings_and_refreshes_on_change(gallery_setup):
     assert analyzer.embed_calls > first_calls + 1
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a cache with mode 000")
+def test_gallery_reembeds_if_cache_is_unreadable(gallery_setup, caplog):
+    cfg, analyzer, _gdir, _alice, _bob = gallery_setup
+    original = FaceGallery(cfg, analyzer)
+    original.sync()
+    first_calls = analyzer.embed_calls
+    cache = original.cache_path
+    assert not any(str(cache) in record.message for record in caplog.records)
+    cache.chmod(0o000)
+    gallery = FaceGallery(cfg, analyzer)
+    try:
+        assert gallery.sync() is True
+    finally:
+        cache.chmod(0o600)
+    assert analyzer.embed_calls == 2 * first_calls
+    assert gallery.stats()["perPerson"] == {"Alice": 3, "Bob": 2}
+    warnings = [record for record in caplog.records if str(cache) in record.message]
+    assert len(warnings) == 1
+    assert warnings[0].levelname == "WARNING"
+
+
 def test_gallery_matches_household_and_rejects_strangers(gallery_setup):
     cfg, analyzer, _gdir, alice, bob = gallery_setup
     g = FaceGallery(cfg, analyzer)
@@ -711,6 +733,7 @@ class _Vision:
         hint="",
         summary_only=False,
         people=None,
+        vehicles=None,
         focus_objects=None,
     ):
         from keystone.vlm import VisionResult
@@ -719,6 +742,7 @@ class _Vision:
             {
                 "hint": hint,
                 "people": list(people or []),
+                "vehicles": list(vehicles or []),
                 "summary": summary_only,
                 "focus_objects": list(focus_objects or []),
             }
@@ -971,12 +995,15 @@ async def test_native_vehicle_name_is_captioned_but_never_seeds_person_propagati
     job = _job("gate", "ev1", 1_000_000)
     job.payload["vehicleMeta"] = [{"ts": 1_000_500, "roi": {"trackerId": 9, "objectType": "vehicle",
                                                             "matchedName": "Alice's Car"}}]
+    vision.reply = "Alice's Car pulls into the driveway."
     embedder.current = "gate"
     await worker._run_recognize_keyframes(job)
-    assert vision.calls[-1]["people"] == ["Alice's Car (vehicle identified by UniFi Protect license plate)"]
+    assert vision.calls[-1]["people"] == []
+    assert vision.calls[-1]["vehicles"] == ["Alice's Car (vehicle identified by UniFi Protect license plate)"]
     assert notifier.calls[-1]["identities"][0]["kind"] == "vehicle"
-    assert worker.recent_events[0]["description"] == "Alice's Car walks to the door."
+    assert worker.recent_events[0]["description"] == "Alice's Car pulls into the driveway."
     assert all(s.identities == () for s in worker._recent_sightings)
+    vision.reply = "A person walks to the door."
     embedder.current = "kitchen"
     await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
     assert vision.calls[-1]["people"] == []

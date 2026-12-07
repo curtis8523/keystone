@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shutil
 import socket
@@ -58,8 +59,8 @@ def _make_jpeg(color: tuple[int, int, int] = (200, 40, 40)) -> bytes:
     return _encode_jpeg(Image.new("RGB", (320, 180), color))
 
 
-def _standard_flv_tags(flv: bytes) -> list[tuple[int, int, bytes]]:
-    assert flv[:4] == b"FLV\x01" and not (flv[4] & 0x02)
+def _standard_flv_tags(flv: bytes, *, extended: bool = False) -> list[tuple[int, int, bytes]]:
+    assert flv[:4] == b"FLV\x01" and bool(flv[4] & 0x02) is extended
     tags = []
     offset = 13
     while offset < len(flv):
@@ -68,8 +69,11 @@ def _standard_flv_tags(flv: bytes) -> list[tuple[int, int, bytes]]:
         timestamp = int.from_bytes(header[7:8] + header[4:7], "big")
         end = offset + 11 + size
         assert int.from_bytes(flv[end:end + 4], "big") == size + 11
-        tags.append((header[0], timestamp, flv[offset + 11:end]))
         offset = end + 4
+        if extended:
+            assert struct.unpack(">IIq", flv[offset:offset + 16]) == (1000, 0, timestamp)
+            offset += 16
+        tags.append((header[0], timestamp, flv[end - size:end]))
     assert offset == len(flv)
     return tags
 
@@ -103,6 +107,30 @@ class _FakeDetector:
 
     async def detect(self, image_bytes: bytes) -> list[Detection]:
         return []
+
+
+async def test_aiport_start_warns_once_for_unavailable_explicit_decode(tmp_path, monkeypatch, caplog):
+    cfg = Config(state_dir=tmp_path)
+    cfg.device.bind_host = cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.aiport.mgmt_port = 0
+    cfg.acceleration.ffmpeg_hwaccel = "videotoolbox"
+    cfg.resolve_defaults()
+    monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: (None, None))
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+
+    await svc.start()
+    try:
+        await svc.start()
+        warnings = [
+            record.getMessage() for record in caplog.records
+            if record.name == aiport.__name__ and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert "acceleration.ffmpeg_hwaccel=videotoolbox" in warnings[0]
+        assert "decode video in software" in warnings[0]
+    finally:
+        await svc.stop()
 
 
 def test_flv_clock_sync_and_destination_parser():
@@ -142,6 +170,48 @@ def test_flv_clock_sync_and_destination_parser():
     assert canon[10] == 0xE1  # single SPS
     assert canon[29] == 0x01  # single PPS
     assert normalize_avc_sequence_header(canon) == canon
+
+
+def _avcc_nalus(*nals: bytes, length_size: int = 4) -> bytes:
+    return b"".join(len(nal).to_bytes(length_size, "big") + nal for nal in nals)
+
+
+@pytest.mark.parametrize(
+    ("video_header", "length_size", "nals", "expected"),
+    [
+        (0x17, 4, (b"\x09", b"\x67\x42", b"\x68", b"\x06\x80", b"\x65"),
+         (b"\x67\x42", b"\x68", b"\x65")),
+        (0x27, 4, (b"\x09", b"\x06", b"\x41"), (b"\x41",)),
+        (0x37, 4, (b"\x09", b"\x01", b"\x06"), (b"\x01",)),
+        (0x17, 2, (b"\x09", b"\x65\xaa", b"\x06"), (b"\x65\xaa",)),
+        (0x17, 4, (b"\x09", b"\x06"), ()),
+    ],
+)
+def test_strip_avc_aux_nalus(video_header, length_size, nals, expected):
+    header = bytes([video_header, 1, 0, 0, 3])
+    data = header + _avcc_nalus(*nals, length_size=length_size)
+    stripped = aiport_flv.strip_avc_aux_nalus(data, nal_length_size=length_size)
+    assert stripped == (header + _avcc_nalus(*expected, length_size=length_size) if expected else None)
+
+
+@pytest.mark.parametrize(
+    ("header", "body", "length_size"),
+    [
+        ("2701000000", _avcc_nalus(b"\x41", b"\x0c"), 4),
+        ("2701000000", b"\x41", 4),
+        ("2701000000", _avcc_nalus(b"\x09") + b"\x00\x00", 4),
+        ("2701000000", _avcc_nalus(b"\x06") + b"\x00\x00\x00\x00", 4),
+        ("2701000000", _avcc_nalus(b"\x09") + b"\x00\x00\x00\x02\x41", 4),
+        ("1700000000", _avcc_nalus(b"\x09"), 4),
+        ("1702000000", _avcc_nalus(b"\x09"), 4),
+        ("1201000000", _avcc_nalus(b"\x09"), 4),
+        ("1701000000", _avcc_nalus(b"\x09", length_size=5), 5),
+        ("1701", b"", 4),
+    ],
+)
+def test_strip_avc_aux_nalus_leaves_other_payloads_untouched(header, body, length_size):
+    data = bytes.fromhex(header) + body
+    assert aiport_flv.strip_avc_aux_nalus(data, nal_length_size=length_size) is data
 
 
 @pytest.mark.parametrize(
@@ -2930,6 +3000,176 @@ async def test_flv_relay_recovers_from_clock_probe_startup_failure(monkeypatch):
         assert not second.closed and not relay.avc_incompatible
     finally:
         await relay.stop()
+
+
+async def test_flv_relay_strips_avc_aux_nalus_and_preserves_gop(monkeypatch, caplog):
+    avc = bytes.fromhex("17000000000142001efde100046742001e01000168")
+    keyframe = b"\x17\x01\0\0\0"
+    interframe = b"\x27\x01\0\0\0"
+    aud, sei, sps, pps, idr, p_slice = b"\x09", b"\x06\x80", b"\x67\x42\x00\x1e", b"\x68", b"\x65", b"\x41"
+    dirty_idr = keyframe + _avcc_nalus(aud, sps, pps, sei, idr, length_size=2)
+    dirty_p = interframe + _avcc_nalus(aud, sei, p_slice, length_size=2)
+    clean_idr = keyframe + _avcc_nalus(sps, pps, idr, length_size=2)
+    clean_p = interframe + _avcc_nalus(p_slice, length_size=2)
+    # The keyframe flag on aux-only tags must not cause a keyframe or GOP update.
+    standalone = keyframe + _avcc_nalus(aud, sei, length_size=2)
+    upstream = asyncio.StreamReader()
+
+    async def fake_exec(*_args, **_kwargs):
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=upstream, stderr=stderr, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    caplog.set_level("DEBUG", logger=aiport_flv.__name__)
+    received = asyncio.get_running_loop().create_future()
+
+    async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            received.set_result(await reader.read())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(handle_ingest, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        relay = aiport_flv.FlvStreamRelay(
+            ffmpeg_path="ffmpeg", device_id="CAM_AVC", rtsp_url="rtsp://192.0.2.10/stream",
+            destination=f"tcp://127.0.0.1:{port}", include_audio=False,
+        )
+        relay.start()
+        try:
+            async with asyncio.timeout(2):
+                while relay._sinks["video1"].writer is None:
+                    await asyncio.sleep(0.01)
+            upstream.feed_data(
+                b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+                + b"".join(
+                    aiport_flv.build_flv_tag(9, payload, timestamp, extended=False)
+                    for timestamp, payload in [
+                        (0, avc), (10, standalone), (33, dirty_idr),
+                        (42, standalone), (66, dirty_p),
+                    ]
+                )
+            )
+            async with asyncio.timeout(2):
+                while relay.last_stream_clock_ms != 66:
+                    await asyncio.sleep(0.01)
+            snapshot = await relay.snapshot_keyframe_flv()
+            local = relay.subscribe_local()
+            try:
+                cached_gop = await asyncio.wait_for(local.read(), 2)
+            finally:
+                local.close()
+        finally:
+            await relay.stop()
+        wire = await asyncio.wait_for(received, 2)
+
+    assert wire[:13] == b"FLV\x01\x03\x00\x00\x00\x09\x00\x00\x00\x00"
+    assert [tag for tag in _standard_flv_tags(wire, extended=True) if tag[0] == 9] == [
+        (9, 33, avc), (9, 33, clean_idr), (9, 66, clean_p),
+    ]
+    # Local consumers keep raw video tags (preserving recovery-point SEI on open-GOP streams).
+    assert snapshot is not None and _standard_flv_tags(snapshot) == [(9, 33, avc), (9, 33, dirty_idr)]
+    assert cached_gop is not None and _standard_flv_tags(cached_gop) == [
+        (9, 33, avc), (9, 33, dirty_idr), (9, 42, standalone), (9, 66, dirty_p),
+    ]
+    assert sum("Stripped H.264 AUD/SEI" in msg for msg in caplog.messages) == 1
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_flv_relay_preserves_open_gop_recovery_point_for_local_consumers(monkeypatch):
+    """Open-GOP recovery-point SEI stays intact for local FFmpeg decoders while Protect gets stripped tags."""
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    gen = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10", "-frames:v", "16",
+        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-bf", "2", "-g", "8",
+        "-x264-params", "open-gop=1:keyint=8:min-keyint=8:scenecut=0:repeat-headers=1",
+        "-f", "flv", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        encoded, error = await asyncio.wait_for(gen.communicate(), 10)
+    finally:
+        await aiport_flv.terminate_process(gen)
+    if b"Unknown encoder" in error and b"libx264" in error:
+        pytest.skip("FFmpeg has no libx264 encoder")
+    assert gen.returncode == 0, error.decode()
+
+    video_tags = [
+        (ts, payload)
+        for kind, ts, payload in _standard_flv_tags(encoded)
+        if kind == 9 and payload[1] != 2
+    ]
+    last_ts = video_tags[-1][0]
+
+    upstream = asyncio.StreamReader()
+
+    async def fake_exec(*_args, **_kwargs):
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=upstream, stderr=stderr, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    received = asyncio.get_running_loop().create_future()
+
+    async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            received.set_result(await reader.read())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(handle_ingest, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        relay = aiport_flv.FlvStreamRelay(
+            ffmpeg_path="ffmpeg", device_id="CAM_OPENGOP", rtsp_url="rtsp://192.0.2.10/stream",
+            destination=f"tcp://127.0.0.1:{port}", include_audio=False,
+        )
+        relay.start()
+        try:
+            async with asyncio.timeout(2):
+                while relay._sinks["video1"].writer is None:
+                    await asyncio.sleep(0.01)
+            upstream.feed_data(encoded)
+            async with asyncio.timeout(2):
+                while relay.last_stream_clock_ms != last_ts:
+                    await asyncio.sleep(0.01)
+            snapshot = await relay.snapshot_keyframe_flv()
+            local = relay.subscribe_local()
+            try:
+                cached_gop = await asyncio.wait_for(local.read(), 2)
+            finally:
+                local.close()
+        finally:
+            await relay.stop()
+        wire = await asyncio.wait_for(received, 2)
+
+    assert snapshot is not None and cached_gop is not None
+    monkeypatch.undo()
+    # Both local snapshot and cached GOP start on the open-GOP recovery-point keyframe and must decode frames.
+    for payload in (snapshot, cached_gop):
+        dec = await asyncio.create_subprocess_exec(
+            ffmpeg, "-nostdin", "-v", "error", "-f", "flv", "-i", "pipe:0",
+            "-map", "0:v:0", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            jpegs, dec_err = await asyncio.wait_for(dec.communicate(payload), 10)
+        finally:
+            await aiport_flv.terminate_process(dec)
+        assert dec.returncode == 0 and jpegs.startswith(b"\xff\xd8"), dec_err.decode()
+
+    # Protect wire tags still have all SEI (6) and AUD (9) stripped.
+    for kind, _ts, payload in _standard_flv_tags(wire, extended=True):
+        if kind == 9 and payload[1] == 1:
+            pos = 5
+            while pos < len(payload):
+                nlen = int.from_bytes(payload[pos:pos + 4], "big")
+                assert (payload[pos + 4] & 0x1F) not in {6, 9}
+                pos += 4 + nlen
 
 
 async def test_flv_relay_preserves_multi_pps_avc_for_local_consumers(monkeypatch):

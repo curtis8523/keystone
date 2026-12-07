@@ -66,6 +66,7 @@ _FLV_AUDIO = 0x08
 _FLV_VIDEO = 0x09
 _FLV_SCRIPT = 0x12
 _FLV_AVC_CODEC_TAG = 7
+_STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
 # The relay maps video first, so the optional audio output is 0:1.
 _AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
@@ -247,6 +248,65 @@ def normalize_avc_sequence_header(data: bytes) -> bytes:
         + struct.pack(">H", len(pps0))
         + pps0
     )
+
+
+def strip_avc_aux_nalus(data: bytes, *, nal_length_size: int = 4) -> bytes | None:
+    """Remove SEI and AUD from an FLV AVC NALU payload for Protect live view.
+
+    Preserve the FLV video header and all other length-prefixed NAL units verbatim.
+    Return the original payload for clean or malformed data, or None when only
+    SEI and AUD were present.
+    """
+    if (
+        len(data) < 5
+        or data[0] & 0x0F != _FLV_AVC_CODEC_TAG
+        or data[1] != 0x01
+        or nal_length_size not in (1, 2, 3, 4)
+    ):
+        return data
+
+    pos = keep_from = 5
+    kept: list[bytes] | None = None
+    while pos < len(data):
+        nal_start = pos + nal_length_size
+        if nal_start > len(data):
+            return data
+        nal_len = int.from_bytes(data[pos:nal_start], "big")
+        nal_end = nal_start + nal_len
+        if not nal_len or nal_end > len(data):
+            return data
+        if data[nal_start] & 0x1F in _STRIPPED_AVC_NAL_TYPES:
+            if kept is None:
+                kept = []
+            if keep_from < pos:
+                kept.append(data[keep_from:pos])
+            keep_from = nal_end
+        pos = nal_end
+
+    if kept is None:
+        return data
+    if keep_from < pos:
+        kept.append(data[keep_from:pos])
+    return data[:5] + b"".join(kept) if kept else None
+
+
+def _update_gop_cache(
+    tags: list[tuple[int, bytes]],
+    total_bytes: int,
+    ts_ms: int,
+    wire: bytes,
+    *,
+    is_keyframe: bool,
+) -> tuple[list[tuple[int, bytes]], int]:
+    if is_keyframe:
+        return [(ts_ms, wire)], len(wire)
+    if not tags:
+        return tags, total_bytes
+    if total_bytes + len(wire) <= MAX_GOP_CACHE_BYTES:
+        tags.append((ts_ms, wire))
+        return tags, total_bytes + len(wire)
+    # Drop truncated GOP so late joiners wait for the next clean IDR keyframe.
+    return [], 0
 
 
 _STREAM_NAME_PLACEHOLDER = "__KEYSTONE_STREAM__"
@@ -1130,8 +1190,12 @@ class FlvStreamRelay:
             cached_metadata: bytes | None = None
             cached_avc_seq: bytes | None = None
             cached_aac_seq: bytes | None = None
+            avc_nal_length_size = 4
+            logged_nal_strip = False
             gop_tags: list[tuple[int, bytes]] = []
             gop_bytes = 0
+            local_gop_tags: list[tuple[int, bytes]] = []
+            local_gop_bytes = 0
 
             while not self._stopped and (self._sinks or self.has_local_consumers):
                 tag_hdr = await asyncio.wait_for(proc.stdout.readexactly(11), timeout=20.0)
@@ -1159,12 +1223,16 @@ class FlvStreamRelay:
                     continue
 
                 if tag_type == _FLV_VIDEO and data_size >= 2 and data[0] == 0x17 and data[1] == 0x00:
+                    if data_size >= 10 and data[5] == 0x01:
+                        avc_nal_length_size = (data[9] & 0x03) + 1
                     cached_avc_seq = normalize_avc_sequence_header(data)
                     if data != self._avc_sequence:
                         self._keyframe = None
                         self._keyframe_at = 0.0
                         gop_tags = []
                         gop_bytes = 0
+                        local_gop_tags = []
+                        local_gop_bytes = 0
                         self._gop = []
                     self._avc_sequence = data
                     self._publish_local(tag_type, build_flv_tag(_FLV_VIDEO, data, ts_ms, extended=False))
@@ -1190,9 +1258,20 @@ class FlvStreamRelay:
                             self._write_to_sink(sink, seq_wire)
                     continue
 
+                protect_data: bytes | None = data
+                if tag_type == _FLV_VIDEO:
+                    protect_data = strip_avc_aux_nalus(data, nal_length_size=avc_nal_length_size)
+                    if protect_data is not data and not logged_nal_strip:
+                        LOG.debug("Stripped H.264 AUD/SEI for %s", self.device_id)
+                        logged_nal_strip = True
+
                 now_mono = time.monotonic()
                 is_keyframe = (
-                    tag_type == _FLV_VIDEO and data_size >= 2 and data[0] == 0x17 and data[1] == 0x01
+                    tag_type == _FLV_VIDEO
+                    and data_size >= 2
+                    and data[0] == 0x17
+                    and data[1] == 0x01
+                    and protect_data is not None
                 )
                 std_wire = tag_hdr + body_and_prev
                 raw_wire = std_wire + build_extended_trailer(ts_ms)
@@ -1213,23 +1292,29 @@ class FlvStreamRelay:
                     self.last_stream_clock_ms = ts_ms
                     self.last_wall_clock_ms = wall_ms
 
+                # Keep raw video tags (including recovery-point SEI on open-GOP streams) for local decoders.
+                local_gop_tags, local_gop_bytes = _update_gop_cache(
+                    local_gop_tags, local_gop_bytes, ts_ms, raw_wire, is_keyframe=is_keyframe
+                )
                 if is_keyframe:
-                    gop_tags = [(ts_ms, raw_wire)]
-                    self._keyframe = gop_tags[0]
+                    self._keyframe = local_gop_tags[0]
                     self._keyframe_at = now_mono
                     self._media_changed.set()
-                    gop_bytes = len(raw_wire)
-                elif gop_tags:
-                    if gop_bytes + len(raw_wire) <= MAX_GOP_CACHE_BYTES:
-                        gop_tags.append((ts_ms, raw_wire))
-                        gop_bytes += len(raw_wire)
-                    else:
-                        # Drop truncated GOP so late joiners wait for the next clean IDR keyframe
-                        gop_tags = []
-                        gop_bytes = 0
-                self._gop = gop_tags
+                self._gop = local_gop_tags
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     self._publish_local(tag_type, std_wire)
+
+                if protect_data is None:
+                    continue
+
+                protect_wire = (
+                    raw_wire
+                    if protect_data is data
+                    else build_flv_tag(_FLV_VIDEO, protect_data, ts_ms)
+                )
+                gop_tags, gop_bytes = _update_gop_cache(
+                    gop_tags, gop_bytes, ts_ms, protect_wire, is_keyframe=is_keyframe
+                )
 
                 any_active = False
                 for sink in list(self._sinks.values()):
@@ -1259,7 +1344,7 @@ class FlvStreamRelay:
                             continue
                         sink.last_sync_mono = now_mono
 
-                    if self._write_to_sink(sink, raw_wire):
+                    if self._write_to_sink(sink, protect_wire):
                         any_active = True
 
                 self.running = any_active and bool(self._sinks)

@@ -41,3 +41,8 @@ configuration:
   ai_port:
     name: AI Port
     description: Enable a virtual AI Port for paired cameras. Free TCP port 443 on the Home Assistant OS host before enabling.
+  backfill_older_events:
+    name: Backfill older events
+    description: >-
+      Index events recorded before Keystone was adopted so Find Anything can search them. Requires Protect 7.3.74
+      or later. A large recording history can take hours. New events are processed first.

@@ -1,6 +1,6 @@
 name: Keystone
 slug: keystone
-version: "0.1.9"
+version: "0.1.10"
 description: Local AI Key, AI Port, and Find Anything search for UniFi Protect
 url: https://github.com/seeARMS/keystone/tree/main/home-assistant/keystone
 arch:
@@ -26,6 +26,7 @@ options:
   enhance_face: true
   face_recognition: true
   ai_port: true
+  backfill_older_events: false
 schema:
   controller_ip: str
   memory_profile: list(full|balanced|lite)
@@ -39,3 +40,4 @@ schema:
   enhance_face: bool
   face_recognition: bool
   ai_port: bool
+  backfill_older_events: bool

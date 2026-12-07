@@ -514,6 +514,59 @@ describe("services", () => {
     }
   })
 
+  describe("License plates", () => {
+    const lpr = { ...status.lpr, enabled: true, ready: true, nativeProtect: true }
+    const control = { enabled: true, protectVersion: "7.4.114", protectAiSettings: { lpr: false } }
+    const controlOn = { ...control, protectAiSettings: { lpr: true } }
+
+    it("warns when Protect reports License Plate Recognition off for a ready AI Key", () => {
+      const off = service("lpr", { lpr, control })
+      const on = service("lpr", { lpr, control: controlOn })
+
+      expect(off).toMatchObject({
+        title: "License plates",
+        tone: "warn",
+        state: "Off in Protect",
+        headline: on.headline,
+        chips: on.chips,
+        rows: on.rows,
+        noticeLabel: "Disabled in UniFi Protect",
+      })
+      expect(off.notice).toContain("Legacy Camera Enhancement → License Plate Recognition")
+      expect(off.notice).toContain("All Motion")
+    })
+
+    it("shows Ready without a notice when Protect enables License Plate Recognition", () => {
+      const on = service("lpr", { lpr, control: controlOn })
+      expect(on).toMatchObject({ tone: "ok", state: "Ready" })
+      expect(on.noticeLabel).toBeUndefined()
+      expect(on.notice).toBeUndefined()
+    })
+
+    it.each([
+      ["setting unreported", { control: { ...control, protectAiSettings: {} } }, "Ready"],
+      ["control disabled", { control: { ...control, enabled: false } }, "Ready"],
+      ["native Protect disabled", { lpr: { ...lpr, nativeProtect: false } }, "Ready"],
+      ["LPR disabled", { lpr: { ...lpr, enabled: false } }, "Off"],
+      ["model loading", { lpr: { ...lpr, ready: false } }, "Loading"],
+      ["model load error", { lpr: { ...lpr, ready: false, lastError: "Model load failed" } }, "Error"],
+    ] satisfies [string, KeystoneStatus, string][])("preserves the card with %s", (_case, overrides, state) => {
+      const card = service("lpr", { lpr, control, ...overrides })
+      expect(card.state).toBe(state)
+      expect(card.notice).toBeUndefined()
+    })
+
+    it.each([
+      ["Degraded", { failing: false, consecutiveFailures: 1 }],
+      ["Failing", { failing: true, consecutiveFailures: 3 }],
+    ] as const)("keeps the Protect notice when inference is %s", (state, health) => {
+      const card = service("lpr", { lpr, control, inference: { "lpr:detector": health } })
+      expect(card.state).toBe(state)
+      expect(card.noticeLabel).toBe("Disabled in UniFi Protect")
+      expect(card.notice).toContain("All Motion")
+    })
+  })
+
   it("flags Speech to text when Protect disables enableSTT and notes postVLM=false on Vision", () => {
     const sttOff: KeystoneStatus = {
       ...status,

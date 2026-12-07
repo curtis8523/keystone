@@ -52,7 +52,7 @@ def normalize_vision_option(option: str, value: str, choices: tuple[str, ...]) -
 
 NAME_RULES = (
     "Never guess, infer, or invent a person's name. Only if a 'Known people' line is provided may you "
-    "refer to those listed people by name (e.g. 'Alex walks up to the front door'), and only for the "
+    "refer to those listed people by name, and only for the "
     "person in the frames that the line refers to; describe everyone else generically.\n"
 )
 
@@ -133,14 +133,29 @@ class VisionResult:
     vehicle_interaction: str | None = None
 
 
+def _clean_prompt_labels(labels: list[str] | None) -> list[str]:
+    return [" ".join(str(label).split()) for label in (labels or []) if str(label).strip()]
+
+
 def build_people_line(people: list[str] | None) -> str:
     """Render the verified-identity line injected into the user prompt ('' when none)."""
-    cleaned = [" ".join(str(p).split()) for p in (people or []) if str(p).strip()]
+    cleaned = _clean_prompt_labels(people)
     if not cleaned:
         return ""
     return (
         "Known people: " + "; ".join(cleaned) + ". Use the name naturally as the subject "
         "(e.g. 'NAME walks to the door') for that person; do not name anyone else."
+    )
+
+
+def build_vehicles_line(vehicles: list[str] | None) -> str:
+    """Render vehicle labels separately from verified person names."""
+    cleaned = _clean_prompt_labels(vehicles)
+    if not cleaned:
+        return ""
+    return (
+        "Known vehicles: " + "; ".join(cleaned) + ". Use the label naturally for that vehicle only; "
+        "do not name any person unless listed under 'Known people'."
     )
 
 
@@ -541,12 +556,13 @@ class VisionClient:
         hint: str = "",
         summary_only: bool = False,
         people: list[str] | None = None,
+        vehicles: list[str] | None = None,
         focus_objects: list[str] | None = None,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
-        ``people`` lists verified identities (e.g. "Alex (identified by face recognition)");
-        when empty the model is told nothing about names and must describe people generically.
+        ``people`` lists verified person identities. ``vehicles`` lists vehicle labels,
+        including plate reads. The prompt permits personal names only from ``people``.
         """
         if not self.enabled:
             raise RuntimeError("Vision provider is disabled")
@@ -644,6 +660,9 @@ class VisionClient:
         people_line = build_people_line(people)
         if people_line:
             user_prompt += f"\n{people_line}"
+        vehicles_line = build_vehicles_line(vehicles)
+        if vehicles_line:
+            user_prompt += f"\n{vehicles_line}"
         focus_line = build_focus_line(focus_objects)
         if focus_line:
             user_prompt += f"\n{focus_line}"

@@ -373,6 +373,26 @@ async def test_describe_image_logs_index_metadata_and_callback(worker, caplog):
     assert "describeImage callback event=evt cam=cam delivered=True thumbnailTags=[] searchSnapshots=[]" in caplog.text
 
 
+@pytest.mark.parametrize("with_person", [False, True], ids=["vehicle-only", "mixed"])
+async def test_describe_image_splits_protect_identity_labels(worker, with_person):
+    vehicle = object_meta(2, 3000, "vehicle")
+    vehicle["roi"]["matchedName"] = "14T734"
+    body = caption_request("native-identities", "image")["payload"]
+    body["vehicleMeta"] = [vehicle]
+    expected_people = []
+    if with_person:
+        person = object_meta(1, 3000, "person")
+        person["roi"]["matchedName"] = "Maya"
+        body["personMeta"] = [person]
+        expected_people = ["Maya (identified by UniFi Protect)"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    kwargs = worker.vision.describe.await_args.kwargs
+    assert kwargs["people"] == expected_people
+    assert kwargs["vehicles"] == ["14T734 (vehicle identified by UniFi Protect license plate)"]
+
+
 async def test_recognize_out_of_window_object_does_not_inherit_caption_attributes(worker, long_recognize_event):
     body = long_recognize_event
     body["thumbnailMeta"] = [
@@ -1355,6 +1375,19 @@ async def test_caption_object_types_do_not_filter_on_demand_summary(worker):
     assert worker.vision.describe.await_args.kwargs["summary_only"]
     assert worker._post_json_callback.await_args.args[1] == {"description": "Motion in the yard."}
     assert worker.status()["captionsSkipped"] == {"camera": 0, "object_type": 0}
+
+
+async def test_on_demand_summary_passes_remembered_lpr_identity_as_vehicle(worker):
+    worker._remember_event_identities(
+        "manual", [Identity("ABC123", "lpr", kind="vehicle", plate="ABC123")],
+    )
+    request = on_demand_request()
+    await execute(worker, request["command"], request["payload"])
+
+    kwargs = worker.vision.describe.await_args.kwargs
+    assert kwargs["summary_only"] is True
+    assert kwargs["people"] == []
+    assert kwargs["vehicles"] == ["the vehicle with license plate ABC123 (read by license plate recognition)"]
 
 
 @pytest.mark.parametrize("vision_enabled", [False, True])

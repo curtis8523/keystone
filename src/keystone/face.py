@@ -1262,6 +1262,9 @@ class FaceGallery:
             raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             return {}
+        except OSError as exc:
+            LOG.warning("Could not read face gallery cache %s: %s", self.cache_path, exc)
+            return {}
         if raw.get("version") != CACHE_VERSION or raw.get("model") != self.analyzer.model_id:
             return {}
         entries = raw.get("entries")

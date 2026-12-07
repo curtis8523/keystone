@@ -714,8 +714,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "faces":
         return _cmd_faces(args)
     if args.subcommand == "run":
-        cfg = load_config(args.config)
+        env_messages: list[tuple[int, str]] = []
+        cfg = load_config(args.config, env_messages=env_messages)
         _setup_logging(cfg.log_level)
+        config_log = logging.getLogger("keystone.config")
+        for level, message in env_messages:
+            config_log.log(level, "%s", message)
         asyncio.run(_run_daemon(cfg))
         return 0
     return 1

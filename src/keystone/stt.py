@@ -48,6 +48,8 @@ from .ort_runtime import (
     OPENVINO_EP,
     create_onnx_session,
     normalize_accel_provider,
+    openvino_targets_gpu,
+    probe_openvino_devices,
     session_provider_label,
 )
 
@@ -688,7 +690,9 @@ class WhisperOnnxTranscriber:
         ):
             import onnxruntime as ort
 
-            if OPENVINO_EP in ort.get_available_providers():
+            devices = probe_openvino_devices() if OPENVINO_EP in ort.get_available_providers() else ()
+            # Without a GPU, the encoder runs on CPU whatever its quantization (#235).
+            if devices is None or any(openvino_targets_gpu(device_id) for device_id, _ in devices):
                 LOG.warning(
                     "Whisper %s int8 encoder is running on CPU. OpenVINO GPU can reject "
                     "dynamic integer graphs during session initialization. For GPU inference "

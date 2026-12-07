@@ -825,9 +825,11 @@ def _resolve_openvino_device(device: str) -> tuple[str | None, str | None]:
             if len(matched) != len(requested):
                 return f"AUTO:{','.join(matched)}", None
         return device, None
+    # Without an accelerator, use ONNX Runtime's CPU provider. OpenVINO's CPU plugin needs
+    # several times the memory (about 5 GB instead of 0.6 GB for int8 CLIP ViT-L/14, #235);
+    # openvino_device: CPU still requests it explicitly.
     visible = ", ".join(device_id for device_id, _ in devices) or "no devices"
-    reason = f"OpenVINO found {visible} and no accelerator matching {device}."
-    return ("CPU" if matched else None), reason
+    return None, f"OpenVINO found {visible} and no accelerator matching {device}."
 
 
 def _is_load_config_rejection(exc: Exception) -> bool:

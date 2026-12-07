@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -54,6 +55,9 @@ def normalize_camera_id(camera_id: str) -> str:
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
 DEFAULT_VISION_MODEL = "qwen3.5:9b"
+# Protect 7.3.74+ runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
+# UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
+PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
 
 
 @dataclass
@@ -214,8 +218,8 @@ class EmbeddingsConfig:
     ollama_model: str = "nomic-embed-text"
     # Opt-in: lets Protect 7.3.74+ backfill Find Anything embeddings for historical events.
     retroactive_processing: bool = False
-    # Max retroactive (multipleImages) jobs held at once; live jobs use a separate queue.
-    retroactive_max_queued: int = 32
+    # Target max queued retroactive (multipleImages) jobs. The default holds one full Protect batch.
+    retroactive_max_queued: int = PROTECT_RETRO_BUDGET_PER_PROCESSOR
     # Optional pause after each retroactive event so low-power hosts keep CPU headroom.
     retroactive_batch_delay_ms: int = 0
     reverification: bool = True
@@ -308,6 +312,9 @@ class LprConfig:
     max_plate_chars: int = 10
     min_plate_px: int = 24  # Minimum plate box short side (source pixels)
     max_frames: int = 6  # Frames scanned per AI Key event
+    stationary_cooldown_seconds: int = 3600  # AI Key only; 0 disables suppression
+    # Plate formats used to fix look-alike characters (0/O, 1/I, 8/B ...): us, de
+    plate_formats: list[str] = field(default_factory=lambda: ["us"])
 
 
 @dataclass
@@ -558,7 +565,7 @@ class Config:
 
     def validate_lpr(self) -> None:
         """Normalize lpr.* settings (raises ValueError on invalid values)."""
-        from .lpr import normalize_detector, normalize_ocr_model
+        from .lpr import normalize_detector, normalize_ocr_model, normalize_plate_formats
 
         lpr = self.lpr
         for key in ("enabled", "native_protect", "auto_download"):
@@ -585,6 +592,13 @@ class Config:
         lpr.max_frames = int(lpr.max_frames)
         if not 1 <= lpr.max_frames <= 32:
             raise ValueError("lpr.max_frames must be between 1 and 32")
+        cooldown = lpr.stationary_cooldown_seconds
+        if isinstance(cooldown, str):
+            cooldown = int(cooldown)
+        if isinstance(cooldown, bool) or cooldown < 0:
+            raise ValueError("lpr.stationary_cooldown_seconds must be >= 0")
+        lpr.stationary_cooldown_seconds = int(cooldown)
+        lpr.plate_formats = normalize_plate_formats(lpr.plate_formats)
 
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
@@ -979,9 +993,33 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
                 setattr(obj, key, value)
 
 
-def load_config(config_path: str | Path | None = None, *, use_env: bool = True) -> Config:
-    """Load config from YAML file (if present) and overlay environment variables."""
+# Unraid template dropdowns. Unraid sends a dropdown's whole option list when its
+# value is empty, as older templates' blank-first provider fields did. Booleans are
+# covered by their cast function.
+_UNRAID_DROPDOWN_ENV = {"VISION_PROVIDER", "ACCEL_PROVIDER", "ACCEL_FFMPEG_HWACCEL", "WEB_BIND_HOST"}
+
+
+def _format_override_value(attr: str, value: Any) -> str:
+    if (
+        attr in {"api_key", "password", "token", "postgres_admin_url", "webhook_url"}
+        or (attr.endswith(("_api_key", "_password", "_token")) and attr != "sync_postgres_password")
+    ):
+        return "***"
+    text = str(value).lower() if isinstance(value, bool) else str(value)
+    if attr.endswith("_url"):
+        text = re.sub(r"^(\s*(?:(?:[\w+.-]+:)?//)?)[^/?#]*@", r"\1", text, count=1)
+    return text.replace("\r", r"\r").replace("\n", r"\n")
+
+
+def load_config(
+    config_path: str | Path | None = None,
+    *,
+    use_env: bool = True,
+    env_messages: list[tuple[int, str]] | None = None,
+) -> Config:
+    """Load YAML and environment values, optionally collecting sanitized startup messages."""
     cfg = Config()
+    raw: dict[str, Any] = {}
     path_str = str(config_path) if config_path else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
     if path_str:
         path = Path(path_str).expanduser()
@@ -1208,6 +1246,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("LPR_MAX_PLATE_CHARS", cfg.lpr, "max_plate_chars", int),
         ("LPR_MIN_PLATE_PX", cfg.lpr, "min_plate_px", int),
         ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
+        ("LPR_STATIONARY_COOLDOWN_SECONDS", cfg.lpr, "stationary_cooldown_seconds", int),
+        ("LPR_PLATE_FORMATS", cfg.lpr, "plate_formats", str),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),
@@ -1219,9 +1259,35 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
     ]
+    sections = {id(value): key for key, value in vars(cfg).items()}
     for suffix, target, attr, cast in env_map:
-        raw_val = os.environ.get(env_var(suffix))
-        if raw_val is not None and raw_val != "":
-            setattr(target, attr, cast(raw_val))
+        name = env_var(suffix)
+        raw_val = os.environ.get(name)
+        if not raw_val:
+            continue
+        ignored = "|" in raw_val and (cast is _as_bool or suffix in _UNRAID_DROPDOWN_ENV)
+        value = None if ignored else cast(raw_val)
+        old = getattr(target, attr)
+        if env_messages is not None and (ignored or value != old):
+            section = "" if target is cfg else sections[id(target)]
+            key = f"{section}.{attr}" if section else attr
+            yaml_section = raw.get(section) if section else raw
+            in_yaml = isinstance(yaml_section, dict) and yaml_section.get(attr) is not None
+            if ignored:
+                source = "config.yaml" if in_yaml else "its default"
+                env_messages.append((
+                    logging.WARNING,
+                    f"Ignoring {name} because its value looks like an Unraid option list. "
+                    f"Using {key} from {source}.",
+                ))
+            else:
+                source = "config.yaml" if in_yaml else "default"
+                env_messages.append((
+                    logging.INFO,
+                    f"{key}={_format_override_value(attr, value)} from {name} "
+                    f"({source}: {_format_override_value(attr, old)})",
+                ))
+        if not ignored:
+            setattr(target, attr, value)
 
     return cfg.resolve_defaults()

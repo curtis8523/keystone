@@ -33,9 +33,11 @@ from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .stt import Transcriber, create_transcriber
 from .tls import (
+    PeerCertificateError,
     build_client_ssl_context,
     build_server_ssl_context,
     ensure_device_certificate,
+    format_endpoint,
     load_or_pin_fingerprint,
 )
 from .vlm import VisionClient
@@ -343,15 +345,31 @@ class KeystoneRuntime:
         ai_key = self.config.device.enabled
 
         # Pin controller TLS fingerprints (control/media share :7442/:7444; search :7443 may differ)
-        control_fp, _ = await asyncio.to_thread(
-            load_or_pin_fingerprint,
-            self.config.state_dir,
-            "control",
-            self.config.controller.host,
-            self.config.controller.control_port,
-            configured_fingerprint=self.config.controller.control_fingerprint,
-            auto_pin=self.config.controller.auto_pin_tls,
-        )
+        controller = self.config.controller
+        try:
+            control_fp, _ = await asyncio.to_thread(
+                load_or_pin_fingerprint,
+                self.config.state_dir,
+                "control",
+                controller.host,
+                controller.control_port,
+                configured_fingerprint=controller.control_fingerprint,
+                auto_pin=controller.auto_pin_tls,
+            )
+        except PeerCertificateError as exc:
+            endpoint = format_endpoint(controller.host, controller.control_port)
+            reason = str(exc.__cause__ or exc)
+            msg = (
+                f"Could not fetch UniFi Protect control TLS certificate from {endpoint} ({reason}). "
+                "Check controller.host (controller_ip in Home Assistant) and verify firewall rules "
+                f"allow TCP {controller.control_port} from Keystone to Protect (on a UniFi gateway "
+                "running Protect across VLANs, allow traffic to the Gateway zone / LAN Local, "
+                "not only inter-VLAN rules)."
+            )
+            LOG.error("%s", msg)
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(msg) from exc
+            raise PeerCertificateError(msg) from exc
 
         search_fp: str | None = None
         client_ssl = None

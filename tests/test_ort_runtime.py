@@ -581,9 +581,10 @@ def test_create_onnx_session_silent_cpu_fallback_label(
 @pytest.mark.parametrize(
     ("spec", "devices", "target", "fell_back"),
     [
-        ("AUTO:GPU,CPU", ["CPU"], "CPU", True),
-        ("AUTO:NPU,GPU,CPU", ["CPU"], "CPU", True),
-        ("AUTO", ["CPU"], "CPU", True),
+        # Without an accelerator, AUTO uses ORT's CPU provider, not OpenVINO's CPU plugin (#235).
+        ("AUTO:GPU,CPU", ["CPU"], None, True),
+        ("AUTO:NPU,GPU,CPU", ["CPU"], None, True),
+        ("AUTO", ["CPU"], None, True),
         ("CPU", ["CPU"], "CPU", False),
         ("GPU", ["CPU"], None, True),
         ("NPU", ["CPU", "GPU"], None, True),
@@ -1269,7 +1270,7 @@ async def test_runtime_status_includes_acceleration_report(
         assert acc["openvinoDevices"] == [{"id": "CPU", "name": "Intel CPU"}]
         assert acc["hardware"]["videoDecode"] == {"ready": True, "backend": "vaapi", "device": node.path}
         assert "intel-opencl-icd" in acc["diagnostics"][0]
-        assert acc["activeProviders"]["embeddingsVision"] == f"{OPENVINO_EP}(CPU)"
+        assert acc["activeProviders"]["embeddingsVision"] == CPU_EP
         fallback = acc["fallbacks"]["clip:vision"]
         assert fallback["requestedProvider"] == f"{OPENVINO_EP}(AUTO:NPU,GPU,CPU)"
         assert "no accelerator matching" in fallback["reason"]

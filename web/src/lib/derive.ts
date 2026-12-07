@@ -967,13 +967,17 @@ export function deriveServices(
   const [detShort, detFull] = shortModel(lpr.detector)
   const [ocrShort, ocrFull] = shortModel(lpr.ocr)
   const platesRead = num(lpr.platesRecognized, num(lpr.aiKeyPlates))
+  const lprOffInProtect =
+    Boolean(lpr.enabled) && ctrlEnabled && lpr.nativeProtect === true && ctrl.protectAiSettings?.lpr === false
   const plates: ServiceView = {
     id: "lpr",
     title: "License plates",
     ...(!lpr.enabled
       ? { tone: "off" as const, state: "Off" }
       : lpr.ready
-        ? { tone: "ok" as const, state: "Ready" }
+        ? lprOffInProtect
+          ? { tone: "warn" as const, state: "Off in Protect" }
+          : { tone: "ok" as const, state: "Ready" }
         : lpr.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Loading" }),
@@ -993,6 +997,12 @@ export function deriveServices(
         ]
       : [],
     disabledHint: lpr.enabled ? undefined : "lpr.enabled: true",
+    ...(lpr.ready && lprOffInProtect
+      ? {
+          noticeLabel: "Disabled in UniFi Protect",
+          notice: "Protect reports License Plate Recognition off for the AI Key, so plates Keystone reads won't appear in Protect. On G4/G5 cameras, enable Legacy Camera Enhancement → License Plate Recognition. On Protect 7.4, also turn on All Motion for at least one camera under Legacy Camera Enhancement.",
+        }
+      : {}),
     error: errorText(lpr.lastError),
     raw: status.lpr ?? {},
   }

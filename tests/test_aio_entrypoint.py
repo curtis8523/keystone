@@ -1,5 +1,6 @@
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,11 @@ UNRAID_TEMPLATE = ROOT / "unraid/keystone.xml"
 VISION_URL = "http://192.0.2.50:11434"
 POSTGRES_SETUP = ROOT / "docker/init-protect-db.sql"
 TEST_PG_PASSWORD = "test-only !@:/% password"
+UNRAID_PROVIDER_OPTIONS = {
+    "KEYSTONE_VISION_PROVIDER": ("ollama", "openai-compatible", "openai", "anthropic", "openvino", "disabled"),
+    "KEYSTONE_ACCEL_PROVIDER": ("auto", "cpu", "openvino", "cuda", "migraphx"),
+    "KEYSTONE_ACCEL_FFMPEG_HWACCEL": ("auto", "vaapi", "none"),
+}
 
 
 def test_aio_entrypoint_bash_syntax():
@@ -60,21 +66,9 @@ def test_unraid_template_variables():
     assert variables.keys() <= config_env | entrypoint_env
     assert variables["KEYSTONE_CONTROLLER_HOST"].get("Required") == "true"
 
-    provider = variables["KEYSTONE_VISION_PROVIDER"]
-    assert provider.attrib["Default"].split("|") == [
-        "",
-        "ollama",
-        "openai-compatible",
-        "openai",
-        "anthropic",
-        "openvino",
-        "disabled",
-    ]
-    assert not provider.text
-
     for target in ("PROVIDER", "BASE_URL", "MODEL", "API_KEY"):
         assert variables[f"KEYSTONE_VISION_{target}"].get("Required") == "false"
-    for target in ("BASE_URL", "MODEL", "API_KEY"):
+    for target in ("PROVIDER", "BASE_URL", "MODEL", "API_KEY"):
         field = variables[f"KEYSTONE_VISION_{target}"]
         assert field.get("Default") == ""
         assert not field.text
@@ -104,20 +98,57 @@ def test_unraid_template_variables():
     assert aiport.get("Default") == "false|true"
     assert aiport.text == "false"
 
-    for target, default in {
-        "PROVIDER": "|auto|openvino|cuda|migraphx|cpu",
-        "OPENVINO_DEVICE": "",
-        "FFMPEG_HWACCEL": "|auto|vaapi|none",
-    }.items():
+    for target in ("PROVIDER", "OPENVINO_DEVICE", "FFMPEG_HWACCEL"):
         field = variables[f"KEYSTONE_ACCEL_{target}"]
-        assert field.get("Default") == default
+        assert field.get("Default") == ""
         assert field.get("Display") == "advanced"
         assert field.get("Required") == "false"
         assert not field.text
 
+    for target, options in UNRAID_PROVIDER_OPTIONS.items():
+        description = variables[target].attrib["Description"]
+        assert "Leave blank to use config.yaml" in description
+        for option in options:
+            assert re.search(rf"(?<![\w-]){re.escape(option)}(?![\w-])", description)
+    for field in variables.values():
+        if "|" in field.attrib["Default"]:
+            assert field.text and field.text in field.attrib["Default"].split("|"), field.attrib
+
     assert container.findtext("Repository") == "ghcr.io/seearms/keystone-aio:latest"
     assert "ghcr.io/seearms/keystone-aio:latest-intel" in container.findtext("Overview", "")
     assert not container.findall("./Config[@Type='Device']")
+
+
+def test_unraid_option_lists_use_yaml(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.yaml"
+    config = yaml.safe_load(EXAMPLE_CONFIG.read_text())
+    config["faces"]["enabled"] = True
+    config["device"]["advertise_ip"] = "192.0.2.10"
+    config_path.write_text(yaml.safe_dump(config))
+    expected = load_config(config_path, use_env=False)
+    option_lists = {
+        field.attrib["Target"]: field.attrib["Default"]
+        for field in ET.parse(UNRAID_TEMPLATE).getroot().findall("./Config[@Type='Variable']")
+        if "|" in field.attrib["Default"]
+    }
+    option_lists.update({
+        "KEYSTONE_VISION_PROVIDER": "|ollama|openai-compatible|openai|anthropic|disabled",
+        "KEYSTONE_ACCEL_PROVIDER": "|auto|openvino|cuda|migraphx|cpu",
+        "KEYSTONE_ACCEL_FFMPEG_HWACCEL": "|auto|vaapi|none",
+    })
+    for target, options in option_lists.items():
+        monkeypatch.setenv(target, options)
+    assert load_config(config_path) == expected
+
+    messages = []
+    assert load_config(config_path, env_messages=messages) == expected
+    assert len(messages) == len(option_lists)
+    for target in option_lists:
+        assert any(
+            level == logging.WARNING and target in msg
+            and "option list" in msg and "ignoring" in msg.lower()
+            for level, msg in messages
+        ), target
 
 
 @pytest.fixture(scope="module")
@@ -142,6 +173,8 @@ def aio_run(tmp_path, aio_bash):
     pgdata.mkdir()
     (pgdata / "PG_VERSION").write_text("17\n")
     config_path = tmp_path / "config.yaml"
+    state_path = tmp_path / "state"
+    state_path.mkdir()
     # Point the real startup script at test devices without touching host GPU devices.
     entrypoint = tmp_path / ENTRYPOINT.name
     script = ENTRYPOINT.read_text().replace("/dev/dri/", f"{tmp_path}/dri/")
@@ -150,7 +183,14 @@ def aio_run(tmp_path, aio_bash):
         "install": """printf 'install %s\n' "$*" >> "$ARGV_LOG"
 if [ "$1" != "-d" ]; then cp "$EXAMPLE_CONFIG" "$KEYSTONE_CONFIG"; fi
 """,
-        "chown": "exit 0",
+        "chown": r"""if [ "$1" = "-h" ]; then
+    shift
+    [ "$1" != "--" ] || shift
+    [ "$1" = "keystone:keystone" ] || exit 1
+    shift
+    for entry do printf '%s/%s\n' "$(pwd -P)" "${entry#./}"; done >> "${ARGV_LOG}.chown"
+fi
+""",
         "setpriv": r"""printf 'setpriv %s\n' "$*" >> "$ARGV_LOG"
 is_keystone=false
 if [ "$1" = "--reuid=keystone" ]; then is_keystone=true; fi
@@ -278,7 +318,7 @@ PY
         "SETPRIV_LOG": str(tmp_path / "setpriv.log"),
         "PGDATA": str(pgdata),
         "KEYSTONE_CONFIG": str(config_path),
-        "KEYSTONE_STATE_DIR": str(tmp_path / "state"),
+        "KEYSTONE_STATE_DIR": str(state_path),
         "KEYSTONE_CONTROLLER_HOST": "192.0.2.10",
         "KEYSTONE_DEVICE_ADVERTISE_IP": "192.0.2.11",
         "KEYSTONE_DEVICE_POSTGRES_ADMIN_URL": "postgresql:///postgres?host=/run/postgresql",
@@ -320,6 +360,73 @@ def test_aio_bundled_postgres_keeps_socket_url_and_ensures_role(aio_run):
     assert "hostssl unifi-protect   unifi-protect   192.0.2.10/32" in (
         config_path.with_name("postgres") / "pg_hba.conf"
     ).read_text()
+
+
+def _treat_root_named_entries_as_root_owned(work: Path) -> None:
+    # Substitute only the UID predicate. The system find still traverses and prunes
+    # the fixture, so the test needs neither root access nor a particular local UID.
+    find = work / "bin" / "find"
+    find.write_text("""#!/bin/sh
+exec "$TEST_PYTHON" -c '
+import os
+import sys
+args = sys.argv[1:]
+index = args.index("-uid")
+assert args[index + 1] == "0"
+args[index:index + 2] = ["-name", "root-*"]
+os.execv(os.environ["REAL_FIND"], ["find", *args])
+' "$@"
+""")
+    find.chmod(0o755)
+
+
+def test_aio_repairs_only_root_owned_state_and_skips_postgres_and_config(aio_run):
+    run, config_path = aio_run
+    work = config_path.parent.resolve()
+    state = work / "data"
+    state.mkdir()
+    config_path = state / "root-config[manual].yaml"
+    config_path.write_bytes(EXAMPLE_CONFIG.read_bytes())
+    pgdata = state / "root-postgres"
+    (work / "postgres").rename(pgdata)
+    (pgdata / "root-file").touch()
+    outside = work / "outside"
+    outside.mkdir()
+    (outside / "root-outside").touch()
+    linked = state / "root-link"
+    linked.symlink_to(outside, target_is_directory=True)
+    gallery = state / "root-gallery"
+    gallery.mkdir()
+    cache = gallery / "root-cache with spaces"
+    cache.touch()
+    (gallery / "smb-owned").touch()
+    (gallery / "keystone-owned").touch()
+
+    _treat_root_named_entries_as_root_owned(work)
+    result = run(
+        KEYSTONE_STATE_DIR=str(state),
+        KEYSTONE_CONFIG=str(config_path),
+        PGDATA=str(pgdata),
+        REAL_FIND=shutil.which("find"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"Gave 3 root-owned files under {state} back to the keystone user" in result.stdout
+    assert set((work / "argv.log.chown").read_text().splitlines()) == {str(gallery), str(cache), str(linked)}
+
+
+
+def test_aio_starts_when_state_repair_fails(aio_run):
+    run, config_path = aio_run
+    work = config_path.parent.resolve()
+    (work / "state" / "root-cache").touch()
+    _treat_root_named_entries_as_root_owned(work)
+    chown = work / "bin" / "chown"
+    chown.write_text('#!/bin/sh\n[ "$1" = -h ] || exit 0\necho "chown: Read-only file system" >&2\nexit 1\n')
+    chown.chmod(0o755)
+    result = run(REAL_FIND=shutil.which("find"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Read-only file system" in result.stderr
+    assert "root-owned files" not in result.stdout
 
 
 def test_aio_external_postgres_requires_password_before_setup(aio_run):

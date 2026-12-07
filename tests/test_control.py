@@ -951,6 +951,53 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
 
 
 @pytest.mark.parametrize(
+    ("enabled", "native_protect"),
+    [(True, True), (False, True), (True, False)],
+    ids=["ai-key-uploads", "disabled", "captions-only"],
+)
+async def test_protect_lpr_logs_transitions_only_for_ai_key_uploads(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, enabled: bool, native_protect: bool
+):
+    cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
+    cfg.lpr.enabled = enabled
+    cfg.lpr.native_protect = native_protect
+    ctrl = ControlService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    caplog.set_level("INFO", logger="keystone.control")
+
+    warning = ("WARNING", "Protect reports License Plate Recognition disabled (enableLprRecognize=false)")
+    recovery = ("INFO", "Protect enabled License Plate Recognition (enableLprRecognize=true)")
+    for value, expected in (
+        (True, None),
+        (False, warning),
+        (False, None),
+        (True, recovery),
+        (True, None),
+        (False, warning),
+    ):
+        caplog.clear()
+        push = {"enableLprRecognize": value}
+        assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
+        records = [
+            record for record in caplog.records
+            if record.name == "keystone.control" and "License Plate Recognition" in record.message
+        ]
+        if expected is None or not (enabled and native_protect):
+            assert not records
+        else:
+            level, message = expected
+            assert len(records) == 1
+            assert records[0].levelname == level
+            assert records[0].message.startswith(message)
+
+
+@pytest.mark.parametrize(
     ("platform", "load1", "memory_reading", "expected_cpu", "expected_memory"),
     [
         pytest.param("linux", 1.23456, (300, 133), 0.3086, 0.5567, id="linux-fractions"),
