@@ -534,6 +534,11 @@ class VisionClient:
         if self.local is not None:
             self.local.close()
 
+    def begin_shutdown(self) -> None:
+        """Tell a built-in model load in its worker thread to stop at its next stage."""
+        if self.local is not None:
+            self.local.begin_shutdown()
+
     async def prepare(self) -> None:
         """Download and load the built-in model ahead of the first caption (no-op for remote providers)."""
         if self.local is not None:

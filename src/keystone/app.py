@@ -673,6 +673,9 @@ class KeystoneRuntime:
             self._camera_names_task = None
         vision_prepare_task = getattr(self, "_vision_prepare_task", None)
         if vision_prepare_task is not None:
+            # Cancelling the task can't stop its worker thread; signal the load first so it stops
+            # at its next stage instead of compiling on and publishing a model after close().
+            self.vision.begin_shutdown()
             vision_prepare_task.cancel()
             await join_cancelled_task(vision_prepare_task)
             self._vision_prepare_task = None

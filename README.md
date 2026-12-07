@@ -317,12 +317,12 @@ vision:
 ```yaml
 vision:
   provider: openvino
-  model: qwen3-vl-4b      # qwen3-vl-2b (1.7 GB) | qwen3-vl-4b (2.9 GB, default) | qwen3-vl-8b (5.1 GB)
+  model: qwen3-vl-4b      # qwen3-vl-2b (1.8 GB) | qwen3-vl-4b (3.1 GB, default) | qwen3-vl-8b (5.5 GB)
   # device: GPU           # default: acceleration.openvino_device, falling back to CPU;
                           # acceleration.enabled: false or cpu_models: [vlm:qwen3-vl-4b] keeps it on CPU
 ```
 
-  The model downloads once, on first start, from a pinned Hugging Face revision; each file is checked against its SHA-256 and kept in `<state_dir>/models/vision` (set `vision.auto_download: false` to require files placed there yourself, or point `model` at a folder exported with `optimum-cli`). Captions run one at a time on their own thread (with a low-priority hint on GPU), and an AI Summary request stops a running caption at the next token. The dashboard's Vision captions card shows the model, its device, download progress and any CPU fallback. As a guide, on an Iris Xe laptop GPU (i7-1360P) a 3-frame caption takes about 5 s with 2B, 8 s with 4B and 12 s with 8B (about 9 s and 14 s for 2B and 4B on its CPU). Detections keep their speed while a caption runs; the caption is what slows down when the GPU is busy.
+  The model downloads once, on first start, from a pinned Hugging Face revision; each file is checked against its SHA-256 and kept in `<state_dir>/models/vision` (set `vision.auto_download: false` to require files placed there yourself, or point `model` at a folder exported with `optimum-cli`). Captions run one at a time on their own thread (with a low-priority hint on GPU), and an AI Summary request stops a running caption at the next token. The dashboard's Vision captions card shows the model, its device, download progress and any CPU fallback. As a guide, on an Iris Xe laptop GPU (i7-1360P) a 3-frame caption takes about 5 s with 2B, 8 s with 4B and 12 s with 8B (about 9 s and 14 s for 2B and 4B on its CPU). Measured on that GPU with CLIP ViT-L/14 (Keystone's per-event model) running in a loop beside captions, its median stayed at about 100 ms (p95 up to 113 ms, single runs up to about 0.5 s against 99 ms idle); the caption is what slows down when the GPU is busy.
 - **Hosted OpenAI or Anthropic:** set `provider` to `openai` or `anthropic`, `base_url` to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, plus `model` and `api_key`.
 - **Gemini Developer API:** set `provider: openai-compatible`, `base_url: https://generativelanguage.googleapis.com/v1beta/openai/`, `model: gemini-3.1-flash-lite`, and `api_key: "${GEMINI_API_KEY}"`. Set `GEMINI_API_KEY` in the Keystone service environment. See [Google's OpenAI compatibility guide](https://ai.google.dev/gemini-api/docs/openai).
 - **Skip descriptions:** set `vision.provider: disabled`. Find Anything search and detections still work with no vision server.
@@ -532,7 +532,7 @@ OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keyst
 | Feature | Memory | Typical speed | Notes |
 | --- | --- | --- | --- |
 | **Base (Find Anything + AI Port detections)** | ~3.5–4.5 GB RAM *(~2 GB with `int8`)* | Instant search; ~6% CPU for 7× 1080p cameras | Runs on CPU |
-| **Event descriptions (vision model)** | 6–12 GB VRAM on your Ollama host *(or cloud API)*; built-in OpenVINO: 1.7–5.1 GB model on disk, ~6 GB RAM for 8B | 2–5 s (discrete GPU) / ~24 s (iGPU, Ollama) / 5–12 s (Intel iGPU, built-in OpenVINO) | Optional; runs on a separate box or cloud, or inside Keystone with `provider: openvino` |
+| **Event descriptions (vision model)** | 6–12 GB VRAM on your Ollama host *(or cloud API)*; built-in OpenVINO: 1.8–5.5 GB model on disk, ~6 GB RAM for 8B | 2–5 s (discrete GPU) / ~24 s (iGPU, Ollama) / 5–12 s (Intel iGPU, built-in OpenVINO) | Optional; runs on a separate box or cloud, or inside Keystone with `provider: openvino` |
 | **Face recognition** *(optional)* | +0.3–0.5 GB RAM | ~0.1–0.3 s per frame | CPU |
 | **Speech transcripts** *(optional)* | +0.3 GB RAM (`whisper-base`) | < 1 s for a 30 s clip | CPU (`whisper-small` uses ~1 GB) |
 | **License plates** *(optional)* | +0.15 GB RAM | ~50 ms per frame | CPU; shared across AI Key & AI Port |
@@ -575,6 +575,8 @@ docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d
 
 In a repository checkout, use the included override and run `python3 scripts/setup-compose.py` for setup. Keep both `-f` options on later Compose commands, including image updates. The override appends `-intel` to `KEYSTONE_IMAGE_TAG` for Keystone, so set the base tag in `.env` (for example `edge`). If your host has multiple GPUs, set `KEYSTONE_RENDER_GID` to the owning group of the node selected by `acceleration.ffmpeg_device`.
 
+For the [built-in OpenVINO caption model](#event-descriptions-ollama-lm-studio-omlx-openai-anthropic) on a host without `/dev/dri`, use `docker-compose.openvino-cpu.yml` in place of `docker-compose.intel.yml`: it selects the `-intel` image without the device passthrough, which Docker refuses on a host that has no `/dev/dri`. `setup-compose.py` picks the right one when `vision.provider` is `openvino`.
+
 The Intel Compose override supplies `KEYSTONE_ACCEL_FFMPEG_HWACCEL=auto`. To use software decode with this override, set `KEYSTONE_ACCEL_FFMPEG_HWACCEL=none` in `.env`. An explicit environment value takes precedence over `config.yaml`.
 
 For **native installs**, install compatible OpenVINO and VA-API drivers for your hardware and replace the CPU ONNX Runtime wheel after installing Keystone.
@@ -583,7 +585,7 @@ For **native installs**, install compatible OpenVINO and VA-API drivers for your
 pip uninstall -y onnxruntime
 pip install 'onnxruntime-openvino>=1.21.0' 'openvino>=2025.0.0'
 # Only for vision.provider: openvino (built-in caption model):
-pip install 'openvino-genai>=2026.0.0'
+pip install 'openvino-genai>=2026.2.0'
 ```
 
 Configure inference and video decode under `acceleration` in `config.yaml`.

@@ -70,6 +70,12 @@ jobs:
             $ks.environment.KEYSTONE_ACCEL_FFMPEG_HWACCEL == "none" and
             .services.postgres.image == "ghcr.io/seearms/keystone-postgres:edge"
           ' <<<"$intel_json"
+          openvino_cpu_json=$(KEYSTONE_IMAGE_TAG=edge \
+            docker compose -f docker-compose.yml -f docker-compose.openvino-cpu.yml config --format json)
+          jq -e '
+            .services.keystone as $ks |
+            $ks.image == "ghcr.io/seearms/keystone:edge-intel" and ($ks | has("devices") | not)
+          ' <<<"$openvino_cpu_json"
 
           echo '# Operator settings survive a rerun' >> config.yaml
           original=$(sha256sum .env config.yaml)

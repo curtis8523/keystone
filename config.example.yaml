@@ -104,7 +104,7 @@ vision:
   language: ""                      # Caption and AI Summary language (e.g. French). Empty, English, or en uses the default.
                                     # Override with KEYSTONE_VISION_LANGUAGE. Structured fields stay English.
   # provider: openvino runs a built-in Qwen3-VL model inside Keystone (no server, no base_url).
-  # Set model to qwen3-vl-2b (1.7 GB), qwen3-vl-4b (2.9 GB, default) or qwen3-vl-8b (5.1 GB), or a
+  # Set model to qwen3-vl-2b (1.8 GB), qwen3-vl-4b (3.1 GB, default) or qwen3-vl-8b (5.5 GB), or a
   # folder exported with optimum-cli. Needs the openvino extra (Intel image / KEYSTONE_ACCEL=intel).
   # device: ""                      # openvino only: GPU | CPU | AUTO:GPU,CPU ("" = acceleration.openvino_device)
   # model_dir: ""                   # openvino only: default <state_dir>/models/vision

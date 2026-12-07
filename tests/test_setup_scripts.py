@@ -221,6 +221,7 @@ def test_compose_setup_builtin_openvino_model(setup_compose, tmp_path, monkeypat
         setup_compose, "fetch_repo_file", lambda rel: fetched.append(rel) or (REPO / rel).read_text(encoding="utf-8")
     )
     monkeypatch.setattr(setup_compose, "docker_compose_cmd", lambda environ: "sudo docker compose")
+    monkeypatch.setattr(setup_compose, "render_device_gid", lambda: 109)  # a host with an Intel render node
     monkeypatch.setattr("builtins.input", Mock(side_effect=[CONTROLLER, "openvino", "2B", "", "", "", "", "", ""]))
     setup_compose.main()
     config = load_config(tmp_path / "config.yaml")
@@ -250,6 +251,16 @@ def test_compose_setup_builtin_openvino_model(setup_compose, tmp_path, monkeypat
     assert not (tmp_path / "docker-compose.yml").exists()
     (tmp_path / "compose.yaml").rename(tmp_path / "docker-compose.yml")
     (tmp_path / "docker-compose.intel.yml").unlink()
+
+    # Without a render node, Docker would refuse the Intel override's /dev/dri: use the -intel image alone.
+    monkeypatch.setattr(setup_compose, "render_device_gid", lambda: None)
+    setup_compose.main()
+    out = capsys.readouterr().out
+    assert "Run sudo docker compose -f docker-compose.yml -f docker-compose.openvino-cpu.yml up -d to start" in out
+    assert fetched[-1] == "docker-compose.openvino-cpu.yml" and not (tmp_path / "docker-compose.intel.yml").exists()
+    cpu_override = (tmp_path / "docker-compose.openvino-cpu.yml").read_text(encoding="utf-8")
+    assert "/dev/dri:" not in cpu_override and "keystone:${KEYSTONE_IMAGE_TAG:-latest}-intel" in cpu_override
+    (tmp_path / "docker-compose.openvino-cpu.yml").unlink()
 
     (tmp_path / "config.yaml").unlink()
     with monkeypatch.context() as setup_vars:
@@ -491,6 +502,21 @@ keystone_intel_render_node "$1" "$2"
     assert result.stdout.strip() == (str(dri / "renderD129") if found else "")
 
 
+def _resolve_accel(script: str, *, platform: str, mode: str) -> subprocess.CompletedProcess[str]:
+    """Run install.sh's accel selection with ``uname -sm`` faked; stdout is the chosen accel_mode."""
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+uname() { printf '%s\n' "$PLATFORM"; }
+''' + script + r'''
+printf '%s\n' "$accel_mode"
+'''],
+        env={**os.environ, "PLATFORM": platform, "KEYSTONE_ACCEL": mode},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 @pytest.mark.parametrize(
     ("platform", "mode", "expected"), [
         ("Linux aarch64", "cuda", "cuda"),
@@ -500,22 +526,35 @@ keystone_intel_render_node "$1" "$2"
     ],
 )
 def test_native_accel_selection_by_platform(platform, mode, expected):
-    result = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
-uname() { printf '%s\n' "$PLATFORM"; }
-keystone_intel_render_node() { [ "$PLATFORM" = "Linux x86_64" ] && echo /dev/dri/renderD128; }
-keystone_resolve_accel 0 false false
-printf '%s\n' "$accel_mode"
-'''],
-        env={**os.environ, "PLATFORM": platform, "KEYSTONE_ACCEL": mode},
-        capture_output=True,
-        text=True,
-        check=False,
+    result = _resolve_accel(
+        'keystone_intel_render_node() { [ "$PLATFORM" = "Linux x86_64" ] && echo /dev/dri/renderD128; }\n'
+        "keystone_resolve_accel 0 false false",
+        platform=platform, mode=mode,
     )
     assert result.returncode == (0 if expected else 1)
     assert result.stdout.strip() == expected
     if not expected:
         assert "CUDA installation requires Linux" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected", "error"), [
+        ("", "intel", ""),
+        ("auto", "intel", ""),
+        ("openvino", "intel", ""),
+        ("cpu", "", "vision.provider openvino needs the OpenVINO packages, which KEYSTONE_ACCEL=cpu would remove"),
+        ("cuda", "", "vision.provider openvino needs the OpenVINO packages, which KEYSTONE_ACCEL=cuda would remove"),
+        ("rocm", "", "Invalid KEYSTONE_ACCEL: 'rocm'"),
+    ],
+)
+def test_native_accel_for_the_builtin_caption_model(mode, expected, error):
+    result = _resolve_accel(
+        "keystone_intel_render_node() { return 1; }\nvision_provider=openvino\nkeystone_resolve_accel 0 false true",
+        platform="Linux x86_64", mode=mode,
+    )
+    assert result.returncode == (0 if expected else 1)
+    assert result.stdout.strip() == expected
+    assert error in result.stderr
 
 
 @pytest.mark.parametrize(

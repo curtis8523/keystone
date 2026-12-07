@@ -757,7 +757,8 @@ export function deriveServices(
   const localState = str(local?.state)
   // The built-in model downloading or compiling is progress, not a failure.
   const localStarting = Boolean(local) && ["idle", "downloading", "loading"].includes(localState)
-  const visionFailing = !localStarting && (vis.ready === false || streak >= JOB_FAILING_AFTER)
+  // A failed caption leaves the model idle until the next one reloads it, so a streak still counts.
+  const visionFailing = (!localStarting && vis.ready === false) || streak >= JOB_FAILING_AFTER
   const legacyProtect = isPre74Protect(ctrl.protectVersion)
   const protectAiSummaryOff =
     vOn && (vis.protectAiSummary === false || ctrl.protectAiSettings?.aiSummary === false)

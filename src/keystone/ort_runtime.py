@@ -578,6 +578,17 @@ _DEVICE_LOST_RE = re.compile(
 )
 
 
+def forces_cpu(acceleration: Any, label: str) -> bool:
+    """True when ``label`` must run on CPU: CPU mode, the cpu provider, or listed in cpu_models."""
+    if acceleration is None:
+        return False
+    return (
+        not getattr(acceleration, "enabled", True)
+        or normalize_accel_provider(getattr(acceleration, "provider", "auto")) == "cpu"
+        or label in getattr(acceleration, "cpu_models", ())
+    )
+
+
 def is_device_lost_error(message: str) -> bool:
     """True for errors that mean the GPU context is gone (not a bad input or shape)."""
     return bool(_DEVICE_LOST_RE.search(message or ""))
@@ -967,7 +978,7 @@ def create_onnx_session(
     provider_mode = normalize_accel_provider(
         getattr(acceleration, "provider", "auto") if acceleration is not None else "auto"
     )
-    if not getattr(acceleration, "enabled", True) or tag in getattr(acceleration, "cpu_models", ()):
+    if forces_cpu(acceleration, tag):
         provider_mode = "cpu"
     device = (getattr(acceleration, "openvino_device", "") or "").strip() or "AUTO:GPU,CPU"
     cache_dir = (

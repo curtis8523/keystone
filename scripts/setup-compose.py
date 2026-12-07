@@ -47,9 +47,10 @@ DEFAULT_MODELS = {
     "openvino": "qwen3-vl-4b",  # built-in model: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b
 }
 INTEL_COMPOSE_FILE = "docker-compose.intel.yml"
+OPENVINO_CPU_COMPOSE_FILE = "docker-compose.openvino-cpu.yml"  # the -intel image without /dev/dri
 OPENVINO_NOTE = (
-    f"  The built-in caption model runs in the Intel image ({INTEL_COMPOSE_FILE}); the first caption\n"
-    "  downloads the model (1.8-5.1 GB) into the state volume."
+    "  The built-in caption model runs in the -intel image, on the Intel GPU when the host has one;\n"
+    "  the first caption downloads the model (1.8-5.5 GB) into the state volume."
 )
 OPTIONAL_FEATURES = (
     (
@@ -632,11 +633,18 @@ def print_summary(
         print(f"  {step}. Status dashboard: http://{host_disp}:{web_port} (no login).")
 
 
-def start_command(compose_cmd: str, vision_provider: str, base_file: str = "docker-compose.yml") -> str:
-    """The `up` command; the built-in OpenVINO model needs the Intel override on top of the base file."""
-    if vision_provider == "openvino":
-        return f"{compose_cmd} -f {base_file} -f {INTEL_COMPOSE_FILE} up -d"
+def start_command(compose_cmd: str, base_file: str, override: str | None) -> str:
+    """The `up` command, with ``override`` (if any) on top of the base file."""
+    if override:
+        return f"{compose_cmd} -f {base_file} -f {override} up -d"
     return f"{compose_cmd} up -d"
+
+
+def fetch_compose_file(work_dir: Path, name: str) -> None:
+    path = work_dir / name
+    if path.is_symlink() or path.exists():
+        raise SystemExit(f"Setup requires a regular local path for {name}.")
+    create_file(path, fetch_repo_file(name), mode=0o644)
 
 
 def main(target: Path | None = None) -> None:
@@ -704,21 +712,20 @@ def main(target: Path | None = None) -> None:
 
     base_compose = next((name for name in COMPOSE_FILENAMES if (work_dir / name).is_file()), None)
     if base_compose is None:
-        compose_file = work_dir / "docker-compose.yml"
-        if compose_file.is_symlink() or compose_file.exists():
-            raise SystemExit(f"Setup requires a regular local path for {compose_file.name}.")
-        create_file(compose_file, fetch_repo_file("docker-compose.yml"), mode=0o644)
-        base_compose = compose_file.name
+        base_compose = "docker-compose.yml"
+        fetch_compose_file(work_dir, base_compose)
     # Keystone's Config lowercases the provider, so a kept `provider: OpenVINO` counts too.
     vision_provider = (
         created[0].provider if created is not None
         else get_yaml_field(config.read_text(encoding="utf-8"), "vision", "provider") or ""
     ).strip().lower()
-    intel_file = work_dir / INTEL_COMPOSE_FILE
-    if vision_provider == "openvino" and not intel_file.is_file():
-        if intel_file.is_symlink() or intel_file.exists():
-            raise SystemExit(f"Setup requires a regular local path for {INTEL_COMPOSE_FILE}.")
-        create_file(intel_file, fetch_repo_file(INTEL_COMPOSE_FILE), mode=0o644)
+    # The built-in OpenVINO model needs the -intel image. docker-compose.intel.yml also passes /dev/dri
+    # through, which Docker refuses on a host without it, so such a host gets the image alone.
+    override = None
+    if vision_provider == "openvino":
+        override = INTEL_COMPOSE_FILE if render_gid is not None else OPENVINO_CPU_COMPOSE_FILE
+        if not (work_dir / override).is_file():
+            fetch_compose_file(work_dir, override)
 
     # The operator edits the config and Keystone reads it. Keystone owns state.
     privileged = [] if os.geteuid() == 0 else ["sudo"]
@@ -729,7 +736,7 @@ def main(target: Path | None = None) -> None:
     )
     subprocess.run([*privileged, "chgrp", env["KEYSTONE_CONFIG_GID"], config], check=True)
     subprocess.run([*privileged, "chmod", "0640", config], check=True)
-    start_cmd = start_command(docker_compose_cmd(os.environ), vision_provider, base_compose)
+    start_cmd = start_command(docker_compose_cmd(os.environ), base_compose, override)
     if created is not None:
         vision, features, written_model, web_bind_host, web_port = created
         print_summary(

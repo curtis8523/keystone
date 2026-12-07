@@ -93,15 +93,21 @@ keystone_resolve_accel() {
   local interactive=$1 has_openvino=$2 has_cuda=$3 requested=${KEYSTONE_ACCEL:-}
   accel_mode=cpu
   accel_render_node=""
+  case "$requested" in
+    "" | auto | cpu | cuda | intel | openvino) ;;
+    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, cuda, or auto)." ;;
+  esac
   if [ "${vision_provider:-}" = openvino ]; then
     # The built-in caption model runs on OpenVINO GenAI (GPU when present, else CPU).
-    [ "$requested" != cpu ] ||
-      die "vision.provider openvino needs the OpenVINO packages; use KEYSTONE_ACCEL=intel (it also runs on CPU)."
+    case "$requested" in
+      cpu | cuda)
+        die "vision.provider openvino needs the OpenVINO packages, which KEYSTONE_ACCEL=$requested would remove; use KEYSTONE_ACCEL=intel (it also runs on CPU)."
+        ;;
+    esac
     requested=intel
   fi
   case "$requested" in
     cpu) return 0 ;;
-    cuda | intel | openvino) ;;
     "" | auto)
       if [ "$has_openvino" = true ]; then
         requested=intel
@@ -111,7 +117,6 @@ keystone_resolve_accel() {
         return 0
       fi
       ;;
-    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, cuda, or auto)." ;;
   esac
   if [ "$requested" = cuda ]; then
     case "$(uname -sm)" in
@@ -520,7 +525,7 @@ PY
     # Either onnxruntime wheel's uninstall can remove files owned by the other;
     # also remove standalone OpenVINO packages so stale probes/telemetry don't linger.
     "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers
-  elif "$pip" show openvino openvino-telemetry openvino-genai >/dev/null 2>&1; then
+  elif "$pip" show openvino openvino-telemetry openvino-genai openvino-tokenizers >/dev/null 2>&1; then
     # Remove lingering standalone OpenVINO packages without touching a working CPU onnxruntime.
     "$pip" uninstall -y openvino openvino-telemetry openvino-genai openvino-tokenizers
   fi

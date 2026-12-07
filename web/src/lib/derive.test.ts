@@ -459,6 +459,13 @@ describe("services", () => {
       worker: {},
     }, [])
     expect(failed).toMatchObject({ tone: "error", state: "Failing", error, errorLabel: "Caption model error" })
+
+    // Each failed caption leaves the model idle until the next one reloads it: a streak is still Failing.
+    const reloading = service("vision", {
+      vision: { ...base, ready: false, local: { ...local, state: "idle" } },
+      worker: { completed: 1, failed: 3, captionConsecutiveFailed: 3, captionLastError: "RuntimeError: decoder exploded" },
+    }, [])
+    expect(reloading).toMatchObject({ tone: "error", state: "Failing", errorLabel: "3 caption jobs failed in a row" })
   })
 
   it("puts the caption model's run health on the vision card", () => {

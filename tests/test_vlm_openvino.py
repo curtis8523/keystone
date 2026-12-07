@@ -111,7 +111,7 @@ def fake_openvino(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _local_model(tmp_path: Path) -> str:
-    folder = tmp_path / "exported"
+    folder = tmp_path / f"exported-{tmp_path.name}"  # its own vlm:<name> health label per test
     folder.mkdir()
     (folder / "openvino_language_model.xml").write_text("<net/>")
     return str(folder)
@@ -159,8 +159,12 @@ def test_normalize_openvino_model(value: str, expected: str):
     assert normalize_openvino_model(value, ollama_default="qwen3.5:9b") == expected
 
 
-def test_normalize_openvino_model_paths_and_errors():
-    assert normalize_openvino_model("/models/my-vlm") == str(Path("/models/my-vlm"))
+def test_normalize_openvino_model_paths_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    assert normalize_openvino_model("/models/my-vlm") == str(Path("/models/my-vlm").resolve())
+    # Config is resolved twice at startup, so a relative export folder must normalise to itself.
+    monkeypatch.chdir(tmp_path)
+    once = normalize_openvino_model("./export")
+    assert once == str(tmp_path.resolve() / "export") and normalize_openvino_model(once) == once
     with pytest.raises(ValueError, match="qwen3-vl-2b, qwen3-vl-4b, qwen3-vl-8b"):
         normalize_openvino_model("llava:7b")
 
@@ -241,8 +245,12 @@ def test_ensure_model_downloads_verifies_and_skips_next_time(tmp_path: Path, tin
     assert fetched == ["sub/weights.bin"]
 
 
-def test_close_stops_a_model_download_in_progress(tmp_path: Path, tiny_model: dict[str, bytes]):
+def test_close_stops_a_model_download_in_progress(
+    tmp_path: Path, tiny_model: dict[str, bytes], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(vlm_openvino, "device_candidates", lambda requested: (["CPU"], None))
     cap = OpenVinoCaptioner(VisionConfig(provider="openvino", model="tiny", model_dir=str(tmp_path)))
+    cap.pipeline_factory = lambda *args: pytest.fail("no pipeline after shutdown")
     fetched: list[str] = []
 
     def downloader(url: str, dest: Path, sha: str, advance) -> None:
@@ -254,7 +262,7 @@ def test_close_stops_a_model_download_in_progress(tmp_path: Path, tiny_model: di
     cap.downloader = downloader
     cap._load_sync()
     assert len(fetched) == 1  # the next file was never started
-    assert cap.state == "failed" and "_Cancelled" in (cap.last_error or "")
+    assert cap.state == "idle" and cap.last_error is None  # a shutdown, not a failure
     assert not (tmp_path / "tiny" / ".keystone-verified").exists()
 
 
@@ -298,14 +306,21 @@ def test_download_file_removes_partial_file_on_hash_mismatch(tmp_path: Path, mon
 def test_device_candidates_follow_acceleration_and_fall_back_to_cpu(monkeypatch: pytest.MonkeyPatch):
     from keystone import ort_runtime
 
+    monkeypatch.setattr(ort_runtime, "probe_openvino_status", lambda: ort_runtime.OpenVinoProbeResult(devices=None))
     monkeypatch.setattr(ort_runtime, "_resolve_openvino_device", lambda d: ("AUTO:GPU,CPU", None))
     assert device_candidates("AUTO:GPU,CPU") == (["GPU", "CPU"], None)
     monkeypatch.setattr(ort_runtime, "_resolve_openvino_device", lambda d: ("GPU.1", None))
     assert device_candidates("GPU.1") == (["GPU.1", "CPU"], None)
     monkeypatch.setattr(ort_runtime, "_resolve_openvino_device", lambda d: ("CPU", "no GPU found"))
     assert device_candidates("GPU") == (["CPU"], "no GPU found")
-    monkeypatch.setattr(ort_runtime, "_resolve_openvino_device", lambda d: (None, "probe crashed"))
-    assert device_candidates("GPU") == (["CPU"], "probe crashed")
+    monkeypatch.setattr(ort_runtime, "_resolve_openvino_device", lambda d: (None, "no accelerator matching GPU"))
+    assert device_candidates("GPU") == (["CPU"], "no accelerator matching GPU")
+    # Bare AUTO means an accelerator, else CPU; ORT-style precision suffixes are not device names.
+    seen: list[str] = []
+    monkeypatch.setattr(ort_runtime, "_resolve_openvino_device", lambda d: seen.append(d) or (d, None))
+    assert device_candidates("AUTO") == (["GPU", "NPU", "CPU"], None) and seen == ["AUTO:GPU,NPU,CPU"]
+    assert device_candidates("GPU_FP16") == (["GPU", "CPU"], None)
+    assert device_candidates("AUTO:GPU.1_FP16,CPU") == (["GPU.1", "CPU"], None)
     monkeypatch.setattr(ort_runtime.GPU_WATCHDOG, "suspended", True)
     assert device_candidates("GPU")[0] == ["CPU"]
 
@@ -319,6 +334,7 @@ def test_device_candidates_follow_acceleration_and_fall_back_to_cpu(monkeypatch:
         ({"enabled": False}, "GPU", "CPU"),  # CPU mode wins over vision.device, like every other model
         ({"cpu_models": ["vlm:qwen3-vl-4b"]}, "GPU", "CPU"),
         ({"cpu_models": ["vlm:qwen3-vl-8b"]}, "", "AUTO:GPU,CPU"),
+        ({"provider": "cpu"}, "GPU", "CPU"),
     ],
 )
 def test_cpu_mode_and_cpu_models_keep_captions_on_cpu(accel: dict[str, Any], device: str, expected: str):
@@ -329,6 +345,92 @@ def test_cpu_mode_and_cpu_models_keep_captions_on_cpu(accel: dict[str, Any], dev
 # ---------------------------------------------------------------------------
 # Loading, generation, cancellation
 # ---------------------------------------------------------------------------
+
+
+def test_crashed_openvino_probe_stops_before_downloading_or_loading(
+    tmp_path: Path, tiny_model: dict[str, bytes], monkeypatch: pytest.MonkeyPatch
+):
+    from keystone import ort_runtime
+
+    crashed = ort_runtime.OpenVinoProbeResult(devices=None, error="OpenVINO device probe crashed (SIGSEGV)", crashed=True)
+    monkeypatch.setattr(ort_runtime, "probe_openvino_status", lambda: crashed)
+    with pytest.raises(RuntimeError, match="SIGSEGV.*in-process"):
+        device_candidates("CPU")
+    cap = OpenVinoCaptioner(VisionConfig(provider="openvino", model="tiny", model_dir=str(tmp_path)))
+    cap.pipeline_factory = lambda *args: pytest.fail("OpenVINO must not load in-process")
+    cap.downloader = lambda *args: pytest.fail("nothing to download for a model that can't load")
+    cap._load_sync()
+    assert cap.state == "failed" and "SIGSEGV" in (cap.last_error or "")
+
+
+def test_missing_openvino_genai_fails_before_downloading(
+    tmp_path: Path, tiny_model: dict[str, bytes], monkeypatch: pytest.MonkeyPatch
+):
+    real_find_spec = vlm_openvino.importlib.util.find_spec
+    monkeypatch.setattr(
+        vlm_openvino.importlib.util, "find_spec",
+        lambda name, *a: None if name == "openvino_genai" else real_find_spec(name, *a),
+    )
+    cap = OpenVinoCaptioner(VisionConfig(provider="openvino", model="tiny", model_dir=str(tmp_path)))
+    cap.downloader = lambda *args: pytest.fail("no download without openvino-genai")
+    cap._load_sync()
+    assert cap.state == "failed" and "needs the openvino-genai package" in (cap.last_error or "")
+
+
+@pytest.mark.parametrize("stage", ["compile", "warm-up"])
+def test_shutdown_during_load_publishes_no_session(tmp_path: Path, fake_openvino, stage: str):
+    cap: OpenVinoCaptioner
+
+    class ShutdownDuringWarmUp(FakePipeline):
+        def generate(self, user, images, generation_config, streamer):
+            cap.begin_shutdown()
+            return super().generate(user, images, generation_config, streamer)
+
+    def factory(path, device, props):
+        if stage == "compile":
+            cap.close()  # app.stop() arrives while the GPU compiles
+            return FakePipeline(path, device, props)
+        return ShutdownDuringWarmUp(path, device, props, tokens=5)
+
+    cap = _captioner(tmp_path, factory)
+    cap._load_sync()
+    assert cap.state == "idle" and cap.last_error is None
+    assert cap._session is None and cap.active_provider == "unloaded"
+
+
+async def test_gpu_failures_keep_structured_output_and_fall_back_to_cpu(tmp_path: Path, fake_openvino):
+    pipes: list[FakePipeline] = []
+    lost = RuntimeError("CL_OUT_OF_RESOURCES")
+
+    def factory(path, device, props):
+        pipes.append(FakePipeline(path, device, props, fail=lost if device == "GPU" else None))
+        return pipes[-1]
+
+    cap = _captioner(tmp_path, factory)
+    try:
+        await cap.prepare()
+        assert cap.device == "CPU" and "CL_OUT_OF_RESOURCES" in (cap.fallback_reason or "")
+        assert len(pipes[0].calls) == 1  # a lost device is not retried without the schema
+        assert cap.structured is True
+        text = await cap.generate("sys", "user", [_jpeg()], schema={"type": "object"})
+        assert json.loads(text)["description"]
+        assert pipes[1].calls[-1]["config"].structured_output_config is not None
+    finally:
+        cap.close()
+
+
+async def test_schema_less_retry_that_also_fails_keeps_structured_output(tmp_path: Path, fake_openvino):
+    pipes: list[FakePipeline] = []
+    cap = _captioner(tmp_path, lambda p, d, props: pipes.append(FakePipeline(p, d, props)) or pipes[-1])
+    try:
+        await cap.prepare()
+        pipes[0].fail = RuntimeError("decoder exploded")
+        with pytest.raises(RuntimeError, match="decoder exploded"):
+            await cap.generate("sys", "user", [_jpeg()], schema={"type": "object"})
+        assert len(pipes[0].calls) == 3  # warm-up, the caption, its schema-less retry
+        assert cap.structured is True
+    finally:
+        cap.close()
 
 
 async def test_loads_on_gpu_with_low_priority_and_compile_cache(tmp_path: Path, fake_openvino):
@@ -452,17 +554,36 @@ async def test_cancelled_caption_stops_generation_and_frees_the_model(tmp_path: 
 
 
 async def test_generation_error_counts_and_reloads(tmp_path: Path, fake_openvino):
+    broken = False
+
+    class Flaky(FakePipeline):
+        def generate(self, user, images, generation_config, streamer):
+            if broken and self.calls:  # warm-up passes, real frames fail
+                self.calls.append({})
+                raise RuntimeError("decoder exploded")
+            return super().generate(user, images, generation_config, streamer)
+
     pipes: list[FakePipeline] = []
-    cap = _captioner(tmp_path, lambda p, d, props: pipes.append(FakePipeline(p, d, props)) or pipes[-1])
+    cap = _captioner(tmp_path, lambda p, d, props: pipes.append(Flaky(p, d, props)) or pipes[-1])
     try:
         await cap.prepare()
-        pipes[0].fail = RuntimeError("decoder exploded")
+        broken = True
         with pytest.raises(RuntimeError, match="decoder exploded"):
             await cap.generate("sys", "user", [_jpeg()])
         assert cap.state == "idle"
         assert inference_health()[cap.label]["failures"] >= 1
-        text = await cap.generate("sys", "user", [_jpeg()])  # reloads a fresh pipeline
-        assert len(pipes) == 2 and json.loads(text)["description"]
+        broken = False
+        text = await cap.generate("sys", "user", [_jpeg()])  # one failure: reloads on the same GPU
+        assert len(pipes) == 2 and json.loads(text)["description"] and pipes[1].device == "GPU"
+
+        broken = True  # two failures in a row (each on a freshly reloaded GPU pipeline): skip that GPU
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="decoder exploded"):
+                await cap.generate("sys", "user", [_jpeg()])
+        broken = False
+        await cap.generate("sys", "user", [_jpeg()])
+        assert [pipe.device for pipe in pipes] == ["GPU", "GPU", "GPU", "CPU"] and cap.device == "CPU"
+        assert "GPU: RuntimeError: decoder exploded" in (cap.fallback_reason or "")
     finally:
         cap.close()
 
@@ -482,3 +603,40 @@ async def test_structured_output_failure_retries_without_schema(tmp_path: Path, 
         assert json.loads(text)["description"] and cap.structured is False and cap.state == "ready"
     finally:
         cap.close()
+
+
+async def test_runtime_stop_signals_the_model_load_before_cancelling_it(tmp_path: Path):
+    from keystone.app import KeystoneRuntime
+    from keystone.config import Config
+
+    events: list[str] = []
+    load_started = asyncio.Event()
+
+    class Vision:
+        def begin_shutdown(self) -> None:
+            events.append("signal")
+
+        async def close(self) -> None:
+            events.append("close")
+
+    class Embedder:
+        active_provider = "CPUExecutionProvider"
+
+        async def close(self) -> None:
+            return None
+
+    async def loading() -> None:
+        load_started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            events.append("cancelled")
+            raise
+
+    runtime = KeystoneRuntime(
+        Config(state_dir=tmp_path).resolve_defaults(), embedder=Embedder(), vision=Vision()  # type: ignore[arg-type]
+    )
+    runtime._vision_prepare_task = asyncio.create_task(loading())
+    await load_started.wait()
+    await runtime.stop()
+    assert events == ["signal", "cancelled", "close"]
