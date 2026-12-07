@@ -731,6 +731,8 @@ By default Keystone starts with the caption budget. If reasoning exhausts it bef
 
 ## Under the hood (Technical details)
 
+See [Dutch Find Anything search](docs/dutch-search.md) for language setup and examples.
+
 ### Architecture & protocol compatibility
 
 - **AI Key (`UP-AI-KEY`, `0xa5f0`)**: Advertises via Ubiquiti UDP `10001` discovery, serves `/api/info`, `/api/adopt`, and `/api/readopt` over HTTPS (`:8080`), authenticates to Protect via mTLS with pinned controller SHA-256 certificates, handles UCP4 control commands (`:7442`), and syncs rotated passwords to PostgreSQL (`unifi-protect` role) for Protect 7.3+ `isSearchHost` vector search. Keystone intentionally stays in **Basic Understanding** (`supportDeepMode: false`, `supportVlm: false`, `aiMode: "basic"`, legacy dispatch without `aiSched`): Protect 7.4+'s **Deep Understanding** mode is restricted to internal Ubiquiti accounts and replaces `recognizeKeyFrames`/CLIP search with a separate session-describe pipeline.

@@ -19,7 +19,12 @@ from PIL import Image
 from keystone.app import KeystoneRuntime
 from keystone.config import Config, VisionConfig, load_config
 from keystone.ram_tags import RamTagVocabulary
-from keystone.taxonomy import AMBIGUOUS_VEHICLE_MAKES, PROTECT_VEHICLE_MAKES, VEHICLE_MAKES
+from keystone.taxonomy import (
+    AMBIGUOUS_VEHICLE_MAKES,
+    PROTECT_VEHICLE_MAKES,
+    VEHICLE_MAKE_ALIASES,
+    VEHICLE_MAKES,
+)
 from keystone.vlm import (
     _JSON_SCHEMA,
     _SUMMARY_JSON_SCHEMA,
@@ -364,7 +369,7 @@ def test_parse_keeps_make_words_but_not_vehicle_make_without_a_vehicle():
 
 def test_protect_vehicle_makes_are_protect_tags():
     vocab = RamTagVocabulary().tags
-    assert not PROTECT_VEHICLE_MAKES - VEHICLE_MAKES - vocab
+    assert not PROTECT_VEHICLE_MAKES - (VEHICLE_MAKES | VEHICLE_MAKE_ALIASES) - vocab
     assert AMBIGUOUS_VEHICLE_MAKES <= PROTECT_VEHICLE_MAKES
 
 

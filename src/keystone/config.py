@@ -12,6 +12,7 @@ import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -224,6 +225,33 @@ class EmbeddingsConfig:
     retroactive_batch_delay_ms: int = 0
     reverification: bool = True
     max_objects_per_event: int = 8
+
+
+@dataclass
+class SearchOllamaConfig:
+    base_url: str = ""
+    model: str = ""
+
+
+@dataclass
+class SearchTranslationConfig:
+    enabled: bool = False
+    backend: str = "dictionary"
+    fallback_to_original: bool = True
+    timeout_seconds: float = 5.0
+    cache_size: int = 256
+    ollama: SearchOllamaConfig = field(default_factory=SearchOllamaConfig)
+
+
+@dataclass
+class SearchConfig:
+    language: str = "en"
+    auto_default_language: str = "en"
+    translation: SearchTranslationConfig = field(default_factory=SearchTranslationConfig)
+
+    @property
+    def uses_ollama(self) -> bool:
+        return self.language != "en" and self.translation.enabled and self.translation.backend == "ollama"
 
 
 @dataclass
@@ -454,6 +482,7 @@ class Config:
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
+    search: SearchConfig = field(default_factory=SearchConfig)
 
     @property
     def effective_aiport_bind_host(self) -> str:
@@ -509,6 +538,7 @@ class Config:
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
+        self.validate_search()
         self.validate_resource_tuning()
         self.validate_stt()
         self.validate_lpr()
@@ -851,6 +881,57 @@ class Config:
         if acc.gpu_loss_window_minutes < 1:
             raise ValueError("acceleration.gpu_loss_window_minutes must be >= 1")
 
+    def validate_search(self) -> None:
+        from .languages import LANGUAGE_CODES
+
+        search = self.search
+        for key, allowed in (
+            ("language", LANGUAGE_CODES | {"auto"}),
+            ("auto_default_language", LANGUAGE_CODES),
+        ):
+            value = getattr(search, key)
+            if not isinstance(value, str) or value.strip().lower() not in allowed:
+                raise ValueError(f"search.{key} must be one of {', '.join(sorted(allowed))}")
+            setattr(search, key, value.strip().lower())
+
+        translation = search.translation
+        for key in ("enabled", "fallback_to_original"):
+            if not isinstance(getattr(translation, key), bool):
+                raise ValueError(f"search.translation.{key} must be a boolean")
+        if isinstance(translation.backend, str):
+            translation.backend = translation.backend.strip().lower()
+        if not isinstance(translation.backend, str) or translation.backend not in {"none", "dictionary", "ollama"}:
+            raise ValueError("search.translation.backend must be 'none', 'dictionary', or 'ollama'")
+
+        timeout = translation.timeout_seconds
+        if type(timeout) not in (int, float) or not 0 < timeout <= 60:
+            raise ValueError("search.translation.timeout_seconds must be greater than 0 and at most 60")
+        if type(translation.cache_size) is not int or not 0 <= translation.cache_size <= 4096:
+            raise ValueError("search.translation.cache_size must be an integer from 0 to 4096")
+
+        ollama = translation.ollama
+        for key in ("base_url", "model"):
+            value = getattr(ollama, key)
+            if not isinstance(value, str):
+                raise ValueError(f"search.translation.ollama.{key} must be a string")
+            setattr(ollama, key, value.strip())
+        if ollama.base_url:
+            _validate_search_ollama_url(ollama.base_url)
+        if ollama.model and not _is_ollama_model_name(ollama.model):
+            raise ValueError("search.translation.ollama.model must be a model name without whitespace")
+        if search.uses_ollama:
+            self.search_ollama_settings()
+
+    def search_ollama_settings(self) -> tuple[str, str]:
+        ollama = self.search.translation.ollama
+        reuse_vision = self.vision.provider.strip().lower() == "ollama"
+        base_url = ollama.base_url or (self.vision.base_url if reuse_vision else VisionConfig.base_url)
+        model = ollama.model or (self.vision.model if reuse_vision else "")
+        _validate_search_ollama_url(base_url)
+        if not _is_ollama_model_name(model):
+            raise ValueError("search.translation.ollama.model requires an Ollama text-generation model")
+        return base_url, model
+
     def validate_vision(self) -> None:
         """Normalize and validate vision.* request, token budget and cross-camera settings."""
         from .vlm import (
@@ -943,10 +1024,35 @@ class Config:
         )
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
+        self.vision.provider = self.vision.provider.strip().lower()
 
 
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _search_env_bool(value: str) -> bool:
+    if value.strip().lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+        raise ValueError("search translation environment settings must be boolean")
+    return _as_bool(value)
+
+
+def _is_ollama_model_name(value: str) -> bool:
+    return isinstance(value, str) and bool(value) and value.isprintable() and not any(c.isspace() for c in value)
+
+
+def _validate_search_ollama_url(value: str) -> None:
+    try:
+        url = urlsplit(value if isinstance(value, str) else "")
+        if (
+            url.scheme in {"http", "https"} and url.hostname and url.username is None
+            and not any(char in value for char in "?#\\") and (url.port is None or url.port > 0)
+            and value.isprintable() and not any(c.isspace() for c in value)
+        ):
+            return
+    except ValueError:
+        pass
+    raise ValueError("search.translation.ollama.base_url must be an HTTP(S) URL without credentials, query, or fragment")
 
 
 def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
@@ -989,6 +1095,8 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
                 setattr(obj, key, Path(value))
             elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
                 _merge_dict(current, value)
+            elif isinstance(current, SearchConfig | SearchTranslationConfig | SearchOllamaConfig):
+                raise ValueError(f"search configuration section {key!r} must be a mapping")
             else:
                 setattr(obj, key, value)
 
@@ -1165,6 +1273,18 @@ def load_config(
         ),
         ("ACCEL_FFMPEG_HWACCEL", cfg.acceleration, "ffmpeg_hwaccel", str),
         ("ACCEL_FFMPEG_DEVICE", cfg.acceleration, "ffmpeg_device", str),
+        ("SEARCH_LANGUAGE", cfg.search, "language", str),
+        ("SEARCH_AUTO_DEFAULT_LANGUAGE", cfg.search, "auto_default_language", str),
+        ("SEARCH_TRANSLATION_ENABLED", cfg.search.translation, "enabled", _search_env_bool),
+        ("SEARCH_TRANSLATION_BACKEND", cfg.search.translation, "backend", str),
+        (
+            "SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL",
+            cfg.search.translation, "fallback_to_original", _search_env_bool,
+        ),
+        ("SEARCH_TRANSLATION_TIMEOUT_SECONDS", cfg.search.translation, "timeout_seconds", float),
+        ("SEARCH_TRANSLATION_CACHE_SIZE", cfg.search.translation, "cache_size", int),
+        ("SEARCH_TRANSLATION_OLLAMA_BASE_URL", cfg.search.translation.ollama, "base_url", str),
+        ("SEARCH_TRANSLATION_OLLAMA_MODEL", cfg.search.translation.ollama, "model", str),
         ("EMBEDDINGS_ENABLED", cfg.embeddings, "enabled", _as_bool),
         ("EMBEDDINGS_BACKEND", cfg.embeddings, "backend", str),
         ("EMBEDDINGS_MODEL", cfg.embeddings, "model", str),

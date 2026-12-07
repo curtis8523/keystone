@@ -21,7 +21,7 @@ from .config import AccelerationConfig, VisionConfig
 from .taxonomy import (
     AMBIGUOUS_VEHICLE_MAKES,
     PROTECT_VEHICLE_MAKES,
-    VEHICLE_MAKE_ALIASES,
+    VEHICLE_MAKE_SHORT_NAMES,
     VEHICLE_TYPE_WORDS,
 )
 from .text_utils import contains_token_sequence, fold_accents, tokenize_words
@@ -321,7 +321,7 @@ def _make_words(text: str) -> list[str]:
 
     Protect writes two-word makes as one ("landrover"), so those pairs are added joined.
     """
-    words = [VEHICLE_MAKE_ALIASES.get(word, word) for word in tokenize_words(fold_accents(text))]
+    words = [VEHICLE_MAKE_SHORT_NAMES.get(word, word) for word in tokenize_words(fold_accents(text))]
     return words + [a + b for a, b in pairwise(words) if a + b in PROTECT_VEHICLE_MAKES]
 
 
