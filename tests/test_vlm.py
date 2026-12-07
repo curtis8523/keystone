@@ -350,6 +350,17 @@ def test_parse_keeps_make_words_but_not_vehicle_make_without_a_vehicle():
     assert result.tags == ["ram", "sheep"]
     assert "vehicle_make" not in result.attributes
 
+    # Unambiguous make tags are still dropped on non-vehicle scenes when unnamed in the caption,
+    # while ambiguous words like "ram" on a sheep caption remain untouched.
+    dog_answer = {
+        "description": "A dog plays in the yard.",
+        "tags": ["dog", "ford", "blue ford", "cadillac"],
+        "subjects": ["animal"],
+    }
+    assert parse_vision_output(json.dumps(dog_answer)).tags == ["dog"]
+    sheep_answer = {"description": "A sheep grazes.", "tags": ["ram", "sheep"], "subjects": ["animal"]}
+    assert parse_vision_output(json.dumps(sheep_answer)).tags == ["ram", "sheep"]
+
 
 def test_protect_vehicle_makes_are_protect_tags():
     vocab = RamTagVocabulary().tags

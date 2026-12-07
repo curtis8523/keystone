@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 LOG = logging.getLogger(__name__)
 
 _WORD_OR_STOP_RE = re.compile(r"[A-Za-z]+|[.!?]")
+_UNAMBIGUOUS_VEHICLE_MAKES = PROTECT_VEHICLE_MAKES - AMBIGUOUS_VEHICLE_MAKES
 
 VISION_FRAME_LAYOUTS = ("separate", "strip", "hybrid")
 VISION_MULTIMODAL_CONTENT_ORDERS = ("text-first", "image-first")
@@ -294,7 +295,9 @@ def _ground_vehicle_makes(
     )
     without_make = {k: v for k, v in attrs.items() if k != "vehicle_make"}
     if not vehicle_seen:  # "ram" on a sheep is not a make, and vehicle_make can't vouch for itself.
-        return tags, without_make
+        return [
+            tag for tag, ws in zip(tags, tag_words, strict=True) if ws & _UNAMBIGUOUS_VEHICLE_MAKES <= named
+        ], without_make
     # A shared body type ("Ford SUV" on "silver SUV") is no support.
     make = _without_types(_make_words(attrs.get("vehicle_make", "")))
     if known := set(make) & PROTECT_VEHICLE_MAKES:
