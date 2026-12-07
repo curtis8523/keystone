@@ -18,13 +18,20 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, VisionConfig
-from .taxonomy import PROTECT_VEHICLE_MAKES, VEHICLE_MAKE_ALIASES, VEHICLE_TYPE_WORDS
+from .taxonomy import (
+    AMBIGUOUS_VEHICLE_MAKES,
+    PROTECT_VEHICLE_MAKES,
+    VEHICLE_MAKE_ALIASES,
+    VEHICLE_TYPE_WORDS,
+)
 from .text_utils import contains_token_sequence, fold_accents, tokenize_words
 
 if TYPE_CHECKING:
     from .vlm_openvino import OpenVinoCaptioner
 
 LOG = logging.getLogger(__name__)
+
+_WORD_OR_STOP_RE = re.compile(r"[A-Za-z]+|[.!?]")
 
 VISION_FRAME_LAYOUTS = ("separate", "strip", "hybrid")
 VISION_MULTIMODAL_CONTENT_ORDERS = ("text-first", "image-first")
@@ -291,7 +298,8 @@ def _ground_vehicle_makes(
     # A shared body type ("Ford SUV" on "silver SUV") is no support.
     make = _without_types(_make_words(attrs.get("vehicle_make", "")))
     if known := set(make) & PROTECT_VEHICLE_MAKES:
-        supported = known <= named  # A known make must itself be named.
+        # A known make must itself be named, and an ambiguous one as a name: "a Jaguar", not "a jaguar".
+        supported = known <= named and known & AMBIGUOUS_VEHICLE_MAKES <= _proper_nouns(description)
     else:  # An unlisted make must be named in full: "Great Wall", not a brick wall.
         supported = contains_token_sequence(_without_types(words), make)
     if not supported:
@@ -312,6 +320,20 @@ def _make_words(text: str) -> list[str]:
     """
     words = [VEHICLE_MAKE_ALIASES.get(word, word) for word in tokenize_words(fold_accents(text))]
     return words + [a + b for a, b in pairwise(words) if a + b in PROTECT_VEHICLE_MAKES]
+
+
+def _proper_nouns(text: str) -> set[str]:
+    """Words ``text`` capitalizes mid-sentence, lowercased: "jaguar" in "A Jaguar parks", not "Jaguar parks"."""
+    nouns: set[str] = set()
+    sentence_start = True
+    for token in _WORD_OR_STOP_RE.findall(fold_accents(text)):
+        if token in ".!?":
+            sentence_start = True
+            continue
+        if not sentence_start and token[0].isupper():
+            nouns.add(token.lower())
+        sentence_start = False
+    return nouns
 
 
 def _without_types(words: list[str]) -> list[str]:

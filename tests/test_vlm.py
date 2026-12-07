@@ -19,7 +19,7 @@ from PIL import Image
 from keystone.app import KeystoneRuntime
 from keystone.config import Config, VisionConfig, load_config
 from keystone.ram_tags import RamTagVocabulary
-from keystone.taxonomy import PROTECT_VEHICLE_MAKES, VEHICLE_MAKES
+from keystone.taxonomy import AMBIGUOUS_VEHICLE_MAKES, PROTECT_VEHICLE_MAKES, VEHICLE_MAKES
 from keystone.vlm import (
     _JSON_SCHEMA,
     _SUMMARY_JSON_SCHEMA,
@@ -298,6 +298,11 @@ def test_compact_prompt_rules_and_schema_compatibility():
         # Protect writes two-word makes as one word.
         ("A green Land Rover parks.", ["landrover"], "Land Rover", ["landrover"], "Land Rover"),
         ("A green SUV parks.", ["suv", "landrover"], "Land Rover", ["suv"], None),
+        # A make that is also a word must be written as a name; the word alone is no make.
+        ("A jaguar walks beside a blue car.", ["jaguar", "car"], "Jaguar", ["jaguar", "car"], None),
+        ("A mini van and a smart car park.", ["van"], "Smart", ["van"], None),
+        ("A green Jaguar sedan parks.", ["jaguar", "sedan"], "Jaguar", ["jaguar", "sedan"], "Jaguar"),
+        ("A white RAM 1500 pickup idles.", ["ram", "pickup"], "Ram", ["ram", "pickup"], "Ram"),
         # An unrecognised make must be named in full, not share a word or two.
         ("A brick wall runs beside a blue car.", ["car", "great wall"], "Great Wall", ["car"], None),
         ("A blue car passes.", ["car"], "not a blue car", ["car"], None),
@@ -349,6 +354,7 @@ def test_parse_keeps_make_words_but_not_vehicle_make_without_a_vehicle():
 def test_protect_vehicle_makes_are_protect_tags():
     vocab = RamTagVocabulary().tags
     assert not PROTECT_VEHICLE_MAKES - VEHICLE_MAKES - vocab
+    assert AMBIGUOUS_VEHICLE_MAKES <= PROTECT_VEHICLE_MAKES
 
 
 async def test_describe_keeps_makes_beside_a_localized_description(monkeypatch: pytest.MonkeyPatch):
