@@ -18,6 +18,8 @@ from PIL import Image
 
 from keystone.app import KeystoneRuntime
 from keystone.config import Config, VisionConfig, load_config
+from keystone.ram_tags import RamTagVocabulary
+from keystone.taxonomy import PROTECT_VEHICLE_MAKES, VEHICLE_MAKES
 from keystone.vlm import (
     _JSON_SCHEMA,
     _SUMMARY_JSON_SCHEMA,
@@ -290,8 +292,12 @@ def test_compact_prompt_rules_and_schema_compatibility():
         ("A white Volkswagen van parks.", ["vw", "volkswagen"], "VW", ["vw", "volkswagen"], "VW"),
         # Only makes need support: other tags and unlisted words are left alone.
         ("A van parks.", ["white", "delivery", "ups"], None, ["white", "delivery", "ups"], None),
-        # An unrecognised make is still checked against the sentence, and its tag goes with it.
+        # Every make Protect can tag is checked, with or without a vehicle_make.
         ("A black sedan waits.", ["sedan", "cadillac"], "Cadillac", ["sedan"], None),
+        ("A blue car passes.", ["car", "cadillac"], None, ["car"], None),
+        # Protect writes two-word makes as one word.
+        ("A green Land Rover parks.", ["landrover"], "Land Rover", ["landrover"], "Land Rover"),
+        ("A green SUV parks.", ["suv", "landrover"], "Land Rover", ["suv"], None),
         # An unrecognised make must be named in full, not share a word or two.
         ("A brick wall runs beside a blue car.", ["car", "great wall"], "Great Wall", ["car"], None),
         ("A blue car passes.", ["car"], "not a blue car", ["car"], None),
@@ -331,9 +337,18 @@ def test_parse_keeps_makes_it_cannot_check(description, english, kept_tags, kept
     assert result.attributes.get("vehicle_make") == kept_make
 
 
-def test_parse_keeps_make_words_without_a_vehicle():
-    answer = {"description": "A sheep grazes.", "tags": ["ram", "sheep"], "subjects": ["animal"]}
-    assert parse_vision_output(json.dumps(answer)).tags == ["ram", "sheep"]
+def test_parse_keeps_make_words_but_not_vehicle_make_without_a_vehicle():
+    answer = {"description": "A ram grazes.", "tags": ["ram", "sheep"], "subjects": ["animal"]}
+    result = parse_vision_output(json.dumps(answer | {"attributes": {"vehicle_make": "Ram"}}))
+
+    # "ram" is a sheep here, and a vehicle_make on its own is no evidence of a vehicle.
+    assert result.tags == ["ram", "sheep"]
+    assert "vehicle_make" not in result.attributes
+
+
+def test_protect_vehicle_makes_are_protect_tags():
+    vocab = RamTagVocabulary().tags
+    assert not PROTECT_VEHICLE_MAKES - VEHICLE_MAKES - vocab
 
 
 async def test_describe_keeps_makes_beside_a_localized_description(monkeypatch: pytest.MonkeyPatch):

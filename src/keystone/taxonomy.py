@@ -361,3 +361,17 @@ VEHICLE_MAKE_ALIASES: dict[str, str] = {"chevy": "chevrolet", "vw": "volkswagen"
 VEHICLE_MAKES: frozenset[str] = (OBJECT_FILTER_WORDS["vehicle"] - VEHICLE_TYPE_WORDS) | frozenset(
     {"volvo", "gmc", "ram", "dodge", *VEHICLE_MAKE_ALIASES}
 )
+
+# The makes Protect can tag (ram_tags.txt), for checking makes against the caption. Ambiguous
+# names ("jaguar", "mini", "smart") stay out of VEHICLE_MAKES, which also marks an object as a
+# vehicle; "seat" is left out because it is also part of a car.
+PROTECT_VEHICLE_MAKES: frozenset[str] = VEHICLE_MAKES | frozenset(
+    {
+        "abarth", "acura", "alfaromeo", "astonmartin", "bentley", "borgward", "bugatti", "buick",
+        "byd", "cadillac", "chrysler", "citroen", "cupra", "dacia", "ds", "ferrari", "fiat",
+        "fisker", "genesis", "hummer", "infiniti", "jaguar", "karma", "lamborghini", "lancia",
+        "landrover", "lincoln", "lotus", "lucid", "luxgen", "maserati", "mclaren", "mg", "mini",
+        "mitsubishi", "morgan", "nio", "opel", "pagani", "peugeot", "polestar", "renault",
+        "rollsroyce", "saab", "skoda", "smart", "suzuki",
+    }
+)

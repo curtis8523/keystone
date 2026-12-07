@@ -9,6 +9,7 @@ import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -17,7 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, VisionConfig
-from .taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES, VEHICLE_TYPE_WORDS
+from .taxonomy import PROTECT_VEHICLE_MAKES, VEHICLE_MAKE_ALIASES, VEHICLE_TYPE_WORDS
 from .text_utils import contains_token_sequence, fold_accents, tokenize_words
 
 if TYPE_CHECKING:
@@ -281,29 +282,36 @@ def _ground_vehicle_makes(
     tag_words = [set(_make_words(tag)) for tag in tags]
     vehicle_seen = (
         "vehicle" in (subjects or ())
-        or any(key.startswith("vehicle_") for key in attrs)
+        or any(key.startswith("vehicle_") and key != "vehicle_make" for key in attrs)
         or not VEHICLE_TYPE_WORDS.isdisjoint(named.union(*tag_words))
     )
-    if not vehicle_seen:  # "ram" on a sheep is not a make
-        return tags, attrs
+    without_make = {k: v for k, v in attrs.items() if k != "vehicle_make"}
+    if not vehicle_seen:  # "ram" on a sheep is not a make, and vehicle_make can't vouch for itself.
+        return tags, without_make
     # A shared body type ("Ford SUV" on "silver SUV") is no support.
     make = _without_types(_make_words(attrs.get("vehicle_make", "")))
-    if known := set(make) & VEHICLE_MAKES:
+    if known := set(make) & PROTECT_VEHICLE_MAKES:
         supported = known <= named  # A known make must itself be named.
     else:  # An unlisted make must be named in full: "Great Wall", not a brick wall.
         supported = contains_token_sequence(_without_types(words), make)
     if not supported:
-        attrs = {k: v for k, v in attrs.items() if k != "vehicle_make"}
-    # A rejected unlisted make takes its tags too: "cadillac" is not in VEHICLE_MAKES.
+        attrs = without_make
+    # A rejected unlisted make takes its tags too: "great wall" is not one Protect tags.
     unnamed = set() if supported or known else set(make) - named
     return [
-        tag for tag, ws in zip(tags, tag_words, strict=True) if ws & VEHICLE_MAKES <= named and ws.isdisjoint(unnamed)
+        tag
+        for tag, ws in zip(tags, tag_words, strict=True)
+        if ws & PROTECT_VEHICLE_MAKES <= named and ws.isdisjoint(unnamed)
     ], attrs
 
 
 def _make_words(text: str) -> list[str]:
-    """Words of ``text``, accents folded and make aliases spelled out ("Chevy" is "chevrolet")."""
-    return [VEHICLE_MAKE_ALIASES.get(word, word) for word in tokenize_words(fold_accents(text))]
+    """Words of ``text``, accents folded and make aliases spelled out ("Chevy" is "chevrolet").
+
+    Protect writes two-word makes as one ("landrover"), so those pairs are added joined.
+    """
+    words = [VEHICLE_MAKE_ALIASES.get(word, word) for word in tokenize_words(fold_accents(text))]
+    return words + [a + b for a, b in pairwise(words) if a + b in PROTECT_VEHICLE_MAKES]
 
 
 def _without_types(words: list[str]) -> list[str]:
