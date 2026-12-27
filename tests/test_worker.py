@@ -1543,6 +1543,19 @@ async def test_activity_records_the_vision_backend_that_answered(worker, kind):
     assert worker.recent_activity[0]["answeredBy"] == {"role": "fallback", "provider": "ollama", "model": "backup"}
 
 
+@pytest.mark.parametrize(("operation", "retain", "late"), [
+    ("recognizeKeyFrames", True, True), ("describeImage", True, True),
+    ("recognizeKeyFrames", False, False), ("on_demand", True, False),
+])
+def test_only_event_captions_kept_for_history_may_be_late(worker, operation, retain, late):
+    worker.config.vision.process_past_deadline = retain
+    job = SimpleNamespace(deadline=5.0, operation=operation)
+    assert worker._caption_window(job) == {}
+    backend = SimpleNamespace(config=VisionConfig(model="m"), local=None)
+    worker.vision = FailoverVisionClient(backend, backend)
+    assert worker._caption_window(job) == {"deadline": 5.0, "late": late}
+
+
 async def test_vision_allowed_cameras_summary_denial_leaves_caption_health_alone(worker):
     worker.config.vision.allowed_cameras = ["AA-bb"]
     worker._record_job_failure("on_demand", "cam", "provider down")

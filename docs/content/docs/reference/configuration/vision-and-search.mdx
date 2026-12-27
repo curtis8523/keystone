@@ -86,7 +86,7 @@ vision:
 | `fallback.base_url` | empty | `KEYSTONE_VISION_FALLBACK_BASE_URL` | Address of the fallback server. Required except for `openvino` and `gemini`. |
 | `fallback.model` | empty | `KEYSTONE_VISION_FALLBACK_MODEL` | Model on the fallback server. Required except for `openvino`, where empty selects `qwen3-vl-4b`. |
 | `fallback.api_key` | empty | `KEYSTONE_VISION_FALLBACK_API_KEY` | Key for the fallback server. Accepts `"${VAR}"`. |
-| `fallback.timeout_seconds` | `75` | `KEYSTONE_VISION_FALLBACK_TIMEOUT` | Timeout per request to the fallback. It never gets longer than what is left of `vision.timeout_seconds`. |
+| `fallback.timeout_seconds` | `75` | `KEYSTONE_VISION_FALLBACK_TIMEOUT` | Longest time the fallback gets for a caption, the built-in model included. It never gets longer than what is left of `vision.timeout_seconds`. |
 | `fallback.device` | empty | `KEYSTONE_VISION_FALLBACK_DEVICE` | `openvino` only: `GPU`, `CPU` or `AUTO:GPU,CPU` |
 
 The block also accepts `keep_alive`, `num_ctx`, `max_tokens`, `reasoning_first`, `reasoning_max_tokens`, `max_image_side`, `frame_layout`, `multimodal_content_order`, `structured_output`, `extra_body`, `model_dir` and `auto_download`, with the same meanings and defaults as under `vision`. The fallback doesn't inherit any of these, so the main server's key is never sent to it. All other `vision` settings, such as `language`, `custom_prompt`, `max_frames` and `allowed_cameras`, apply to both.

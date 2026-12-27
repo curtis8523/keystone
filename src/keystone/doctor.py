@@ -419,7 +419,7 @@ def _report_local_vision(vision: VisionConfig, check: Callable[[str, bool], None
     elif vision.auto_download:
         print(f"INFO  Local vision model {spec['label']} downloads on first use ({spec['size'] / 1e9:.1f} GB)")
     else:
-        check(f"Local vision model {spec['label']} (vision.auto_download is off)", False)
+        check(f"Local vision model {spec['label']} ({vision.section}.auto_download is off)", False)
 
 
 def _report_acceleration(cfg: Config) -> None:

@@ -795,8 +795,9 @@ class Config:
         if self.acceleration.openvino_onnx_backend == "auto":
             # Two OpenVINO GPU plugins in one process can crash the caption model (see ort_runtime).
             # Only the AI Key starts a caption client, so an AI-Port-only instance keeps ONNX Runtime.
-            captions = self.device.enabled and "openvino" in (self.vision.provider, self.vision.fallback.provider)
-            self.acceleration.openvino_onnx_backend = "openvino" if captions else "onnxruntime"
+            captions = self.device.enabled and self.vision.captions_enabled
+            local = captions and "openvino" in (self.vision.provider, self.vision.fallback.provider)
+            self.acceleration.openvino_onnx_backend = "openvino" if local else "onnxruntime"
         self.validate_cameras()
         self.validate_search()
         self.validate_resource_tuning()

@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
-from keystone_perception.vlm import CameraNotAllowedError, VisionHTTPError, VisionResult
+from keystone_perception.vlm import (
+    CameraNotAllowedError,
+    VisionError,
+    VisionHTTPError,
+    VisionResult,
+)
 
 from .config import AccelerationConfig, VisionConfig
 from .vlm import VisionClient
@@ -28,7 +33,7 @@ RETRY_MAX_S = 900.0
 # Kept back for the fallback even when it usually answers faster: its model may have to load first.
 _MIN_RESERVE_S = 15.0
 _MIN_ATTEMPT_S = 1.0
-# With less of Protect's window left than this, the caption is late whatever happens.
+# With less of Protect's window left than this, a caption that may be late goes straight to its late try.
 _MIN_WINDOW_S = 5.0
 # Protect also has to receive the caption before its window closes.
 _CALLBACK_HEADROOM_S = 2.0
@@ -44,8 +49,8 @@ def create_vision_client(
     if fallback is None:
         return VisionClient(config, acceleration=acceleration)
     return FailoverVisionClient(
-        VisionClient(config, acceleration=acceleration, has_fallback=True),
-        VisionClient(fallback, acceleration=acceleration),
+        VisionClient(config, acceleration=acceleration, failover=True),
+        VisionClient(fallback, acceleration=acceleration, failover=True),
     )
 
 
@@ -67,6 +72,8 @@ class _Backend:
         self.role = role
         self.client = client
         self.down = False
+        # Down, but one request may try it: the background checks can't tell whether it works.
+        self.trial = False
         self.last_error: str | None = None
         self.last_error_at: int | None = None
         self.retry_at: int | None = None
@@ -104,15 +111,23 @@ class _Backend:
     def failed(self, error: str, *, outage: bool) -> None:
         self.last_error = error
         self.last_error_at = int(time.time() * 1000)
-        if not outage or self.down:
+        if self._recovery is not None or not (outage or self.down):
             return
-        self.down = True
+        self.down, self.trial = True, False
         self._failures += 1
         LOG.warning(
             "Vision %s (%s) is down, checking again in %.0fs: %s",
             self.role, self.label, self._retry_delay(), error,
         )
         self._recovery = asyncio.create_task(self._recover(), name=f"vision-{self.role}-recovery")
+
+    def claim_trial(self) -> bool:
+        claimed, self.trial = self.trial, False
+        return claimed
+
+    def return_trial(self) -> None:
+        """The request that claimed the trial ended without testing the backend."""
+        self.trial = self.down and self._recovery is None
 
     def _retry_delay(self) -> float:
         return min(RETRY_BASE_S * 2 ** min(self._failures - 1, 10), RETRY_MAX_S)
@@ -122,16 +137,23 @@ class _Backend:
             delay = self._retry_delay()
             self.retry_at = int((time.time() + delay) * 1000)
             await asyncio.sleep(delay)
+            responded, error = True, self.last_error
             try:
-                up = await self.client.probe()
-                responded, error = True, f"the server no longer lists {self.model}"
+                listed = await self.client.probe()
+                if listed is False:
+                    error = f"the server no longer lists {self.model}"
             except Exception as exc:
-                up = False
-                responded, error = isinstance(exc, (VisionHTTPError, ValueError)), _error_text(exc)
-            # Some servers don't list every model, or refuse the list to a key that can caption. If this
-            # one at least responds, let a caption decide in the end instead of leaving it down for good.
-            if up or (responded and delay >= RETRY_MAX_S):
+                listed = False
+                responded, error = isinstance(exc, (VisionHTTPError, ValueError)), self.describe_error(exc)
+            if listed:
                 self._mark_up()
+                return
+            # Some servers have no model list, leave models out of it, or refuse it to a key that can
+            # caption. If this one at least responds, one caption at a time finds out in the end.
+            if responded and delay >= RETRY_MAX_S:
+                LOG.info("Vision %s (%s) may be back, trying it with the next caption", self.role, self.label)
+                self.trial = True
+                self.retry_at = self._recovery = None
                 return
             self._failures += 1
             self.last_error = error
@@ -142,14 +164,25 @@ class _Backend:
             )
 
     def _mark_up(self) -> None:
-        self.down = False
-        self.retry_at = None
+        self.down = self.trial = False
+        self.retry_at = self._recovery = None
         LOG.info("Vision %s (%s) is back", self.role, self.label)
 
     def _stop_recovery(self) -> None:
         if self._recovery is not None:
             self._recovery.cancel()
             self._recovery = None
+
+    def describe_error(self, exc: Exception) -> str:
+        """``exc`` for status and logs, without the server's own text: it can quote the private request."""
+        if isinstance(exc, VisionError):
+            return exc.summary
+        name = type(exc).__name__
+        if isinstance(exc, (aiohttp.InvalidURL, aiohttp.NonHttpUrlClientError)):
+            return f"{name}: check {self.client.config.section}.base_url"
+        if str(exc) and (isinstance(exc, aiohttp.ClientConnectorError) or self.client.local is not None):
+            return f"{name}: {exc}"[:500]
+        return name
 
     async def close(self) -> None:
         recovery = self._recovery
@@ -172,11 +205,8 @@ class _Backend:
         }
 
 
-def _error_text(exc: Exception) -> str:
-    # The text of these is the whole URL, which can hold a password.
-    if isinstance(exc, (aiohttp.InvalidURL, aiohttp.NonHttpUrlClientError)):
-        return f"{type(exc).__name__}: check base_url"
-    return f"{type(exc).__name__}: {exc}"[:500] if str(exc) else type(exc).__name__
+class WindowClosedError(RuntimeError):
+    """No backend answered, and Protect's window left one of them less than its usual time."""
 
 
 class FailoverVisionClient:
@@ -238,14 +268,24 @@ class FailoverVisionClient:
     def status(self) -> dict[str, Any]:
         return {backend.role: backend.status() for backend in self._backends}
 
-    async def describe(self, images: list[bytes], *, deadline: float | None = None, **options: Any) -> VisionResult:
+    async def describe(
+        self, images: list[bytes], *, deadline: float | None = None, late: bool = False, **options: Any
+    ) -> VisionResult:
         """:meth:`VisionClient.describe`, from whichever backend answers.
 
-        ``deadline`` (``time.monotonic()``) is when Protect stops waiting for the caption.
+        ``deadline`` (``time.monotonic()``) is when Protect stops waiting for the caption. With
+        ``late``, a caption that misses it gets a second try with the full time, for local history.
         """
-        backend, result = await self._first_answer(
-            self._backends, lambda client: client.describe(images, **options), deadline
-        )
+        def ask(client: VisionClient) -> Awaitable[VisionResult]:
+            return client.describe(images, **options)
+
+        try:
+            backend, result = await self._first_answer(self._backends, ask, deadline, late)
+        except WindowClosedError as exc:
+            if not late:
+                raise
+            LOG.info("No caption within Protect's window (%s). Trying again for local history", exc)
+            backend, result = await self._first_answer(self._backends, ask)
         result.answered_by = {
             "role": backend.role, "provider": backend.client.config.provider, "model": backend.model,
         }
@@ -263,46 +303,54 @@ class FailoverVisionClient:
         backends: tuple[_Backend, ...],
         ask: Callable[[VisionClient], Awaitable[T]],
         deadline: float | None = None,
+        late: bool = False,
     ) -> tuple[_Backend, T]:
-        end = time.monotonic() + self.config.timeout_seconds
+        # ``end`` is when the caption has to be ready, ``full_end`` when it would without a window.
+        started = time.monotonic()
+        end = full_end = started + self.config.timeout_seconds
+        if deadline is not None:
+            end = min(end, deadline - _CALLBACK_HEADROOM_S)
+            if end - started <= (_MIN_WINDOW_S if late else 0):
+                raise WindowClosedError("no time left before Protect stops waiting")
         errors: list[str] = []
-        cause: Exception | None = None
-        # A backend that is down only gets a try when the other one failed too.
-        for backend in sorted(backends, key=lambda backend: backend.down):
+        cut_short = False
+        # A backend that is down only gets a try when the other one failed too, or for its trial.
+        for backend in sorted(backends, key=lambda backend: backend.down and not backend.trial):
             started = time.monotonic()
-            limit = full_limit = end - started
-            if errors and backend.down and limit < _MIN_ATTEMPT_S:
+            if errors and end - started < (_MIN_ATTEMPT_S if backend.down else 0):
+                cut_short |= end < full_end
                 break
-            if backend is self.primary and not errors and len(backends) > 1:
-                full_limit = self._primary_limit(limit)
-                limit = self._primary_limit(self._within_window(limit, started, deadline))
+            reserve = backend is self.primary and not errors and len(backends) > 1
+            limit = self._limit(backend, end - started, reserve)
+            full_limit = self._limit(backend, full_end - started, reserve)
+            trial = backend.claim_trial()
             try:
                 async with asyncio.timeout(limit):
                     result = await ask(backend.client)
-            except CameraNotAllowedError:
+            except (CameraNotAllowedError, asyncio.CancelledError):
+                if trial:
+                    backend.return_trial()
                 raise
             except Exception as exc:
                 timed_out = isinstance(exc, TimeoutError) and not str(exc)
-                error = f"no answer within {time.monotonic() - started:.0f}s" if timed_out else _error_text(exc)
+                error = (
+                    f"no answer within {time.monotonic() - started:.0f}s" if timed_out else backend.describe_error(exc)
+                )
+                cut_short |= timed_out and limit < full_limit
                 # Missing a window that Protect made very short doesn't mean the backend is down.
                 rushed = timed_out and limit < min(_MIN_RESERVE_S, full_limit)
                 backend.failed(error, outage=_is_outage(backend.client, exc) and not rushed)
                 errors.append(f"{backend.role} ({backend.label}): {error}")
-                cause = exc
                 continue
             backend.succeeded(time.monotonic() - started)
             if errors:
                 LOG.warning("Vision %s answered instead of %s", backend.role, errors[0])
             return backend, result
-        raise RuntimeError("; ".join(errors)) from cause
+        # Not chained to the last error, whose text can quote the private request.
+        raise (WindowClosedError if cut_short else RuntimeError)("; ".join(errors))
 
-    @staticmethod
-    def _within_window(budget: float, now: float, deadline: float | None) -> float:
-        if deadline is None:
-            return budget
-        window = deadline - _CALLBACK_HEADROOM_S - now
-        # A caption that is already late is only for local history and can take its full time.
-        return min(budget, window) if window > _MIN_WINDOW_S else budget
-
-    def _primary_limit(self, budget: float) -> float:
-        return budget - min(self.fallback.expected_seconds, budget / 2)
+    def _limit(self, backend: _Backend, budget: float, reserve: bool) -> float:
+        """Seconds ``backend`` gets out of ``budget``, after what ``reserve`` keeps for the fallback."""
+        if reserve:
+            budget -= min(self.fallback.expected_seconds, budget / 2)
+        return min(budget, backend.client.config.timeout_seconds)

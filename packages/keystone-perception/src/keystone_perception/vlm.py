@@ -367,6 +367,8 @@ def _has_identifier(text: str) -> bool:
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _THINK_RE = re.compile(r"<think>.*?(?:</think>|\Z)", re.IGNORECASE | re.DOTALL)
+# JSON, whole or cut off, as opposed to a plain-text caption that happens to have a bracket.
+_JSON_ATTEMPT_RE = re.compile(r"""^\{|^\[\s*["{]|\{\s*(?:["'}]|\Z)|```""")
 
 
 @dataclass
@@ -468,6 +470,29 @@ def build_focus_line(focus_objects: list[str] | None, *, grounded: bool = False)
     return ""
 
 
+class VisionError(RuntimeError):
+    """A failed vision request. ``summary`` is Keystone's own wording and safe to show.
+
+    ``detail`` is the backend's: it can quote the request, so it only belongs in ``str(error)``.
+    """
+
+    def __init__(self, summary: str, detail: str = "") -> None:
+        super().__init__(f"{summary}: {detail}" if detail else summary)
+        self.summary = summary
+
+
+class VisionHTTPError(VisionError):
+    """The vision backend answered with an HTTP error status."""
+
+    def __init__(self, summary: str, status: int, detail: str = "") -> None:
+        super().__init__(summary, detail)
+        self.status = status
+
+
+class VisionAnswerError(VisionError, ValueError):
+    """The vision backend's answer has no usable caption."""
+
+
 def _strip_think_and_fences(text: str) -> str:
     """Drop ``<think>`` blocks and Markdown code fences around a model answer."""
     return _FENCE_RE.sub("", _THINK_RE.sub("", text).strip()).strip()
@@ -539,14 +564,17 @@ def _without_types(words: list[str]) -> list[str]:
     return [word for word in words if word not in VEHICLE_TYPE_WORDS]
 
 
-def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -> VisionResult:
+def parse_vision_output(
+    raw_text: str, *, description_is_english: bool = True, strict: bool = False
+) -> VisionResult:
     """Parse structured JSON from VLM output, tolerating fenced JSON or plain text.
 
-    Vehicle makes are checked against the description only when it is English.
+    Vehicle makes are checked against the description only when it is English. ``strict`` refuses
+    broken JSON and JSON that describes nothing, instead of making a caption of it.
     """
     raw = (raw_text or "").strip()
     if not raw:
-        raise ValueError("Vision model returned empty output")
+        raise VisionAnswerError("Vision model returned empty output")
 
     cleaned = _FENCE_RE.sub("", raw).strip()
     try:
@@ -559,7 +587,7 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
     else:
         cleaned = _strip_think_and_fences(raw)
         if not cleaned:
-            raise ValueError("Vision model returned empty output")
+            raise VisionAnswerError("Vision model returned empty output")
 
         candidate = cleaned
         if not candidate.startswith("{"):
@@ -571,11 +599,15 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         try:
             parsed = json.loads(candidate)
         except ValueError:
+            if strict and _JSON_ATTEMPT_RE.search(cleaned):
+                raise VisionAnswerError("Vision model returned broken JSON") from None
             # Graceful plain-text fallback
             summary = " ".join(cleaned.split())[:240]
             return VisionResult(description=summary)
 
         if not isinstance(parsed, dict):
+            if strict and not (isinstance(parsed, str) and parsed.strip()):
+                raise VisionAnswerError("Vision model returned JSON without a description")
             summary = " ".join(cleaned.split())[:240]
             return VisionResult(description=summary)
 
@@ -641,6 +673,8 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
     if desc and description_is_english:
         tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
+        if strict and not tags:
+            raise VisionAnswerError("Vision model returned JSON without a description")
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
     evidence = parsed.get("animal_evidence")
     raw_features = parsed.get("visible_features")
@@ -720,7 +754,7 @@ def _openai_answer(data: dict[str, Any]) -> tuple[str, str | None]:
     """
     choices = data.get("choices") or []
     if not choices:
-        raise RuntimeError("OpenAI-compatible provider returned no choices")
+        raise VisionError("OpenAI-compatible provider returned no choices")
     choice = choices[0]
     message = choice.get("message") or {}
     content = message.get("content")
@@ -812,7 +846,7 @@ def _gemini_answer(data: dict[str, Any]) -> tuple[str, str | None]:
     candidates = data.get("candidates") or []
     if not candidates:
         reason = (data.get("promptFeedback") or {}).get("blockReason")
-        raise RuntimeError(f"Gemini returned no candidates{f' ({reason})' if reason else ''}")
+        raise VisionError("Gemini returned no candidates", str(reason or ""))
     candidate = candidates[0]
     parts = [p for p in (candidate.get("content") or {}).get("parts") or [] if isinstance(p, dict)]
     text = "".join(str(part.get("text") or "") for part in parts if not part.get("thought"))
@@ -858,14 +892,6 @@ def _workers_ai_answer(data: dict[str, Any]) -> tuple[str, str | None]:
 
 class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
-
-
-class VisionHTTPError(RuntimeError):
-    """The vision backend answered with an HTTP error status."""
-
-    def __init__(self, message: str, status: int) -> None:
-        super().__init__(message)
-        self.status = status
 
 
 TRANSIENT_HTTP_STATUSES = frozenset({429, 503})
@@ -951,8 +977,8 @@ class VisionClient:
     """Async VLM client: Ollama, OpenAI-compatible and Anthropic APIs, or a host transport.
 
     ``transport`` serves every other provider name, such as a built-in local model.
-    ``has_fallback`` says another backend can take over: an unreachable server then fails after a
-    short connect timeout, and a broken JSON answer raises instead of becoming the description.
+    ``failover`` says another backend can answer instead: an unreachable server then fails after a
+    short connect timeout, and an answer without a usable caption raises.
     """
 
     def __init__(
@@ -961,10 +987,10 @@ class VisionClient:
         *,
         transport: VisionTransport | None = None,
         user_agent: str = ENGINE_VERSION,
-        has_fallback: bool = False,
+        failover: bool = False,
     ) -> None:
         self.config = config
-        self.has_fallback = has_fallback
+        self.failover = failover
         self.local = transport
         self.user_agent = user_agent
         self.auth_error: str | None = None
@@ -987,7 +1013,7 @@ class VisionClient:
         if self._session is None or self._session.closed:
             timeout = aiohttp.ClientTimeout(
                 total=self.config.timeout_seconds,
-                sock_connect=_FAILOVER_CONNECT_TIMEOUT_S if self.has_fallback else None,
+                sock_connect=_FAILOVER_CONNECT_TIMEOUT_S if self.failover else None,
             )
             self._session = aiohttp.ClientSession(
                 timeout=timeout,
@@ -1221,10 +1247,8 @@ class VisionClient:
             )
 
         raw_text = await self._generate(system_prompt, user_prompt, prepared, schema, max_tokens)
-        if self.has_fallback and _answer_cut_off(raw_text):
-            raise ValueError(f"Vision model {self.config.model} returned an empty answer or broken JSON")
         result = parse_vision_output(
-            raw_text, description_is_english=not language
+            raw_text, description_is_english=not language, strict=self.failover
         )
         return _bound_frame_refs(result, n_frames)
 
@@ -1404,13 +1428,13 @@ class VisionClient:
             text, cut_off = decode(await send(max_tokens))
             self._reasoning_model = self.config.model
         if cut_off == "reasoning":
-            raise RuntimeError(
+            raise VisionError(
                 f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget on "
                 f"reasoning before finishing its answer; raise {self.config.section}.reasoning_max_tokens, "
                 "turn reasoning off for the model, or use a non-reasoning model"
             )
         if cut_off:
-            raise RuntimeError(
+            raise VisionError(
                 f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget "
                 f"before finishing its answer; raise {self.config.section}.max_tokens"
             )
@@ -1444,11 +1468,10 @@ class VisionClient:
         parts = [urlsplit(url) for url in chat_urls if url]
         return [p._replace(path=p.path.removesuffix("/chat/completions") + "/models").geturl() for p in parts]
 
-    async def probe(self) -> bool:
-        """Check the backend without running the model: False when it is up but doesn't list the model.
+    async def probe(self) -> bool | None:
+        """Whether the backend lists the model, without running it. None when it has no list to check.
 
-        Raises when it is unreachable or refuses. A backend without a model list counts as up, since
-        only a caption can tell. A built-in model that isn't loaded is loaded.
+        Raises when it is unreachable or refuses. A built-in model that isn't loaded is loaded.
         """
         if self.local is not None:
             await self.prepare()
@@ -1459,7 +1482,8 @@ class VisionClient:
         session = await self._get_session()
         for url in self._model_urls():
             async with session.get(
-                url, headers=self._auth_headers(), timeout=aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_S)
+                url, headers=self._auth_headers(), allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_S),
             ) as resp:
                 self._check_status("Model check", resp.status)
                 if resp.status in {404, 405, 501}:
@@ -1469,13 +1493,14 @@ class VisionClient:
                 if resp.status != 200:
                     raise VisionHTTPError(f"Model check HTTP {resp.status}", resp.status)
                 return lookup or _lists_model(await resp.json(content_type=None), self.config.model)
-        return True
+        return None
 
     def _check_status(self, label: str, status: int) -> None:
         if 300 <= status < 400:
-            raise RuntimeError(
+            raise VisionHTTPError(
                 f"{label} HTTP {status}: redirect refused. "
-                "Set vision.base_url to the API base URL that serves requests directly."
+                f"Set {self.config.section}.base_url to the API base URL that serves requests directly.",
+                status,
             )
         if status in {401, 403}:
             # Some providers echo the rejected credential in the response body.
@@ -1501,7 +1526,7 @@ class VisionClient:
             self._check_status(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
-                raise VisionHTTPError(f"{label} HTTP {resp.status}: {body}", resp.status)
+                raise VisionHTTPError(f"{label} HTTP {resp.status}", resp.status, body)
             return await resp.json()
 
     async def _post_openai(
@@ -1539,7 +1564,7 @@ class VisionClient:
                         body = first_404
                 fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
                 if fix is None:
-                    raise VisionHTTPError(f"OpenAI-compatible HTTP {resp.status}: {body[:300]}", resp.status)
+                    raise VisionHTTPError(f"OpenAI-compatible HTTP {resp.status}", resp.status, body[:300])
 
                 log_text, apply_fix = _OPENAI_FIXES[fix]
                 apply_fix(payload)
@@ -1552,7 +1577,7 @@ class VisionClient:
         if base in {"", DEFAULT_OLLAMA_URL}:
             if default is None:
                 raise ValueError(
-                    f"vision.base_url must be set for provider {self.config.provider!r}"
+                    f"{self.config.section}.base_url must be set for provider {self.config.provider!r}"
                 )
             return default
         return base

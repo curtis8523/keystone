@@ -3111,9 +3111,11 @@ class WorkerService:
             return "object_type"
         return None
 
-    def _caption_window(self, job: _QueuedJob) -> dict[str, float]:
+    def _caption_window(self, job: _QueuedJob) -> dict[str, Any]:
         """describe() options that let a fallback backend answer before Protect stops waiting."""
-        return {"deadline": job.deadline} if isinstance(self.vision, FailoverVisionClient) else {}
+        if not isinstance(self.vision, FailoverVisionClient):
+            return {}
+        return {"deadline": job.deadline, "late": job.operation in _EVENT_CAPTIONS and self._retain_event_captions}
 
     def _record_caption_skip(self, job: _QueuedJob, reason: str, detected_types: Sequence[str]) -> None:
         job.caption_skipped = True

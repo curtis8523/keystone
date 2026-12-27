@@ -111,6 +111,7 @@ def ensure_openvino_model(
     model_dir: Path,
     *,
     auto_download: bool = True,
+    section: str = "vision",
     downloader: Downloader | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
@@ -142,7 +143,7 @@ def ensure_openvino_model(
             continue
         if not auto_download:
             raise RuntimeError(
-                f"{key}: {rel} is missing or changed in {folder} and vision.auto_download is off"
+                f"{key}: {rel} is missing or changed in {folder} and {section}.auto_download is off"
             )
         url = _HF_URL.format(repo=spec["repo"], revision=spec["revision"], path=rel)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -247,6 +248,7 @@ class OpenVinoCaptioner:
         self.requested_device = "CPU" if cpu else (vision.device or accel.openvino_device or "AUTO:GPU,CPU").strip()
         self.cache_dir = str(Path(accel.openvino_cache_dir) / "genai") if accel.openvino_cache_dir else ""
         self.auto_download = bool(vision.auto_download)
+        self.section = vision.section
         self.state = "idle"  # idle | downloading | loading | ready | failed
         self.device: str | None = None
         self.fallback_reason: str | None = None
@@ -293,7 +295,7 @@ class OpenVinoCaptioner:
             return path
         self.state = "downloading"
         return ensure_openvino_model(
-            self.model, self.model_dir, auto_download=self.auto_download,
+            self.model, self.model_dir, auto_download=self.auto_download, section=self.section,
             downloader=self.downloader, on_progress=self._progress,
         )
 
@@ -330,7 +332,7 @@ class OpenVinoCaptioner:
             # Both checks come before the download, so a setup that can't run the model fetches nothing.
             if self.pipeline_factory is None and importlib.util.find_spec("openvino_genai") is None:
                 raise RuntimeError(
-                    "vision.provider openvino needs the openvino-genai package: use an -intel image, "
+                    f"{self.section}.provider openvino needs the openvino-genai package: use an -intel image, "
                     "the Home Assistant app on amd64, or KEYSTONE_ACCEL=intel for a native install"
                 )
             candidates, reason = device_candidates(self.requested_device)
