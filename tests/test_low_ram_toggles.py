@@ -13,6 +13,7 @@ import time
 import types
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -514,6 +515,17 @@ async def test_snapshot_frames_pair_by_order_and_time_out():
     frames.close()
 
 
+def test_iter_jpeg_frames_handles_every_chunk_boundary():
+    a, b = b"\xff\xd8first\xff\xd9", b"\xff\xd8second\xff\xd9"
+    wire = b"junk" + a + b + a[:4]
+    for split in range(1, len(wire)):
+        buf = bytearray()
+        frames = list(iter_jpeg_frames(buf, wire[:split]))
+        frames.extend(iter_jpeg_frames(buf, wire[split:]))
+        assert frames == [a, b]
+        assert buf == a[:4]
+
+
 def test_iter_jpeg_frames_keeps_partial_tail():
     a, b = _encode(Image.new("RGB", (8, 8))), _encode(Image.new("RGB", (8, 8), "white"))
     buf = bytearray(b"junk" + a + b[:10])
@@ -545,8 +557,7 @@ def test_snapshot_output_pairs_frames_with_real_ffmpeg(tmp_path: Path):
             snapshot_max_width=1920,
             snapshot_fd=snap_fd,
         )
-        i = args.index("-rtsp_transport")
-        del args[i : i + 2]  # RTSP-only input option
+        del args[args.index("-protocol_whitelist") : args.index("-rtsp_transport") + 2]
         out = subprocess.run(args, capture_output=True, check=True, pass_fds=(snap_fd,))
     finally:
         os.close(snap_fd)
@@ -678,10 +689,40 @@ def _detector_for_frame(variant: str, frame_w: int, frame_h: int, box_norm, cls_
     return det
 
 
+def test_yolox_sparse_anchors_keep_grid_stride_and_per_class_thresholds():
+    det = _detector_for_frame("yolox_m", 640, 640, (0.1, 0.1, 0.2, 0.2))
+    det._grids = np.array([[[0, 0], [1, 2], [4, 8]]], dtype=np.float32)
+    det._strides = np.array([[[1], [4], [8]]], dtype=np.float32)
+    rows = np.zeros((1, 3, 85), dtype=np.float32)
+    rows[0, :, 4:6] = [(0.1, 1.0), (0.8, 0.1), (0.4, 1.0)]
+    rows[0, 2, :4] = [4, 8, math.log(4), math.log(8)]
+    det._session.row = rows
+    image = Image.new("RGB", (640, 640))
+    assert not det._detections(image, (0, 0, 640, 640), image.size)
+    (person,) = det._detections(
+        image, (0, 0, 640, 640), image.size, confidence_threshold={"person": 0.4},
+    )
+    assert person.object_type == "person"
+    assert person.box_norm == pytest.approx((48 / 640, 96 / 640, 80 / 640, 160 / 640))
+
+
 def _frame(w: int, h: int) -> bytes:
     buf = BytesIO()
     Image.new("RGB", (w, h), (90, 90, 90)).save(buf, format="JPEG", quality=90)
     return buf.getvalue()
+
+
+@pytest.mark.parametrize(("w", "h"), [(640, 320), (320, 640), (640, 640)])
+def test_yolox_input_is_contiguous_padded_bgr(w, h):
+    det = _detector_for_frame("yolox_m", w, h, (0.1, 0.1, 0.5, 0.5))
+    det._session.run = Mock(wraps=det._session.run)
+    image = Image.new("RGB", (w, h), (2, 5, 8))
+    det._detections(image, (0, 0, w, h), image.size)
+    blob = det._session.run.call_args.args[1]["images"]
+    assert blob.dtype == np.float32 and blob.flags.c_contiguous
+    expected = np.full((1, 3, 640, 640), 114, dtype=np.float32)
+    expected[0, :, :h, :w] = np.array([8, 5, 2])[:, None, None]
+    np.testing.assert_array_equal(blob, expected)
 
 
 @pytest.mark.parametrize("variant", ["yolox_tiny", "yolox_m"])

@@ -146,7 +146,7 @@ export function CameraFlowDiagram() {
         <rect x="8" y="122" width="214" height="82" rx="10" fill="var(--color-fd-secondary)" stroke="var(--color-fd-border)" strokeWidth="1.25" />
         <text x="24" y="146" fontSize="12.5" fontWeight="600" fill="var(--color-fd-foreground)">ONVIF · G3 · Nest</text>
         <text x="24" y="164" fontSize="11" fill="var(--color-fd-muted-foreground)">Reolink, Amcrest, Scrypted, etc.</text>
-        <text x="24" y="184" fontSize="10.5" fontFamily="var(--font-mono)" fill="var(--color-fd-primary)">Pair up to 10 HD / AI Port</text>
+        <text x="24" y="184" fontSize="10.5" fontFamily="var(--font-mono)" fill="var(--color-fd-primary)">Pair with an AI Port</text>
 
         {/* Virtual AI Port box (bottom track only) */}
         <rect x="272" y="122" width="194" height="82" rx="10" fill="var(--color-fd-card)" stroke="var(--color-fd-primary)" strokeWidth="1.5" />

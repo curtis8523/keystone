@@ -11,6 +11,36 @@ from keystone import cli
 from keystone.config import load_config
 
 
+@pytest.fixture
+def media_config(tmp_path, monkeypatch):
+    monkeypatch.setattr("keystone.config.detect_local_ip", lambda host: "127.0.0.1")
+    path = tmp_path / "config.yaml"
+    path.write_text("controller:\n  media_max_bytes: 32\n")
+    return path
+
+
+def test_media_max_bytes_env_overrides_yaml(media_config, monkeypatch):
+    assert load_config(use_env=False).controller.media_max_bytes == 256 * 1024 * 1024
+    assert load_config(media_config, use_env=False).controller.media_max_bytes == 32
+
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_MEDIA_MAX_BYTES", "64")
+    assert load_config(media_config).controller.media_max_bytes == 64
+
+
+@pytest.mark.parametrize("value", ["true", "1.5", "0", "-1"])
+def test_media_max_bytes_rejects_invalid_yaml(media_config, value):
+    media_config.write_text(f"controller:\n  media_max_bytes: {value}\n")
+    with pytest.raises(ValueError, match=r"controller\.media_max_bytes"):
+        load_config(media_config, use_env=False)
+
+
+@pytest.mark.parametrize("value", ["true", "1.5", "0", "-1"])
+def test_media_max_bytes_rejects_invalid_env(media_config, monkeypatch, value):
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_MEDIA_MAX_BYTES", value)
+    with pytest.raises(ValueError):
+        load_config(media_config)
+
+
 def test_stt_window_seconds_env_overrides_yaml(tmp_path, monkeypatch):
     path = tmp_path / "config.yaml"
     assert load_config(use_env=False).stt.window_seconds == 0.0
@@ -33,6 +63,33 @@ def test_stt_window_seconds_rejects_invalid_yaml(tmp_path, value):
     path = tmp_path / "config.yaml"
     path.write_text(f"stt:\n  window_seconds: {value}\n")
     with pytest.raises(ValueError, match=r"stt\.window_seconds"):
+        load_config(path, use_env=False)
+
+
+def test_aiport_transcode_rates_env_overrides_yaml(tmp_path, monkeypatch):
+    ap = load_config(use_env=False).aiport
+    assert (ap.transcode_bitrate_kbps, ap.transcode_maxrate_kbps) == (8000, 12000)
+
+    path = tmp_path / "config.yaml"
+    path.write_text("aiport:\n  transcode_bitrate_kbps: 2250\n  transcode_maxrate_kbps: 3375\n")
+    ap = load_config(path, use_env=False).aiport
+    assert (ap.transcode_bitrate_kbps, ap.transcode_maxrate_kbps) == (2250, 3375)
+
+    monkeypatch.setenv("KEYSTONE_AIPORT_TRANSCODE_BITRATE_KBPS", "1750")
+    monkeypatch.setenv("KEYSTONE_AIPORT_TRANSCODE_MAXRATE_KBPS", "1750")
+    ap = load_config(path).aiport
+    assert (ap.transcode_bitrate_kbps, ap.transcode_maxrate_kbps) == (1750, 1750)
+    monkeypatch.setenv("KEYSTONE_AIPORT_TRANSCODE_MAXRATE_KBPS", "1749")
+    with pytest.raises(ValueError, match=r"aiport\.transcode_maxrate_kbps"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("key", ["transcode_bitrate_kbps", "transcode_maxrate_kbps"])
+@pytest.mark.parametrize("value", ["true", "0", "-1", "2250.5", "invalid"])
+def test_aiport_transcode_rates_reject_invalid_yaml(tmp_path, key, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  {key}: {value}\n")
+    with pytest.raises(ValueError, match=rf"aiport\.{key}"):
         load_config(path, use_env=False)
 
 

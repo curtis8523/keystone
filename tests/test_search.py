@@ -624,6 +624,20 @@ async def test_runtime_drains_semantic_index_thread_before_closing_embedder(tmp_
             await asyncio.wait_for(finished.wait(), 2)
 
 
+async def test_semantic_index_fills_partial_batch_in_order():
+    embedder = _SyntheticSemanticEmbedder()
+    index = SemanticTagIndex(RamTagVocabulary(), embedder)
+    texts = ["truck", "person", "bird", "dog", "van"]
+    matrix = await index._embed_index_texts(texts, 2, None)
+    assert embedder.batch_calls == 3
+    assert matrix.dtype == np.float32
+    np.testing.assert_array_equal(matrix, [embedder._vec(t) for t in texts])
+
+    # A missing row must not silently broadcast one tag's vector to the whole batch.
+    with pytest.raises(ValueError, match="batch shape"):
+        await index._embed_index_texts(texts, 2, AsyncMock(return_value=[embedder._vec("bird")]))
+
+
 async def test_semantic_index_cache_and_zero_shot_retrieval(tmp_path: Path):
     # Include enough filler tags so z-score background statistics are well-conditioned.
     tags = {

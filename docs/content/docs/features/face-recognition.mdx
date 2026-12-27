@@ -97,6 +97,10 @@ faces:
 
 SFace returns a 128-dimensional embedding. Keystone normalizes it and fills the remaining 384 Protect fields with zeros, preserving cosine similarity between SFace embeddings. Use one recognition model for cameras whose faces you want to group together. The local photo gallery rebuilds its cache after a model change. Faces already sent to Protect remain in their original model space.
 
+SFace and ArcFace share the default local gallery threshold of `0.45`, but the same face can score differently with each model. Use [`keystone faces test`](#face-cli) on representative camera frames of people in your gallery and unfamiliar faces.
+
+If a clear, known face consistently scores just below the threshold and beats the runner-up by at least `faces.min_margin`, try lowering `faces.min_similarity` slightly. A lower threshold can increase false matches, so retest unfamiliar faces to check that they stay unnamed. This threshold applies only to local names. Face deduplication and Protect grouping use separate rules.
+
 ## Local face gallery (names in captions) [#face-gallery]
 
 To use household names inside event descriptions (*"Alex walks up to the front door"*), put 5–10 clear, varied photos of each person in `<state_dir>/faces/<Person Name>/` (JPEG, PNG or WebP, one clear face per photo). Lock the folder down with `chmod 700`. Keystone syncs the folder automatically when files change. Set `faces.gallery_dir` to use another folder.

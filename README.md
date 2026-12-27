@@ -30,7 +30,7 @@ These defaults describe the sample `config.yaml`. The guided installers prompt f
   Turn vague *"Vehicle detected"* alerts into sentences like *"White sedan driving past on the driveway"* or *"UPS driver carrying a cardboard box to the front porch."* Checks multiple moments in each clip so passing cars aren't called parked, shares recent context across cameras, and supports one-click summaries on any event.
 
 - **Smart detections on third-party cameras (virtual AI Port)** — *off by default*
-  Pair up to **10 HD** ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) to get native person, vehicle, animal, package, and audio detections, plus custom zones, line crossing, and loitering — all inside Protect.
+  Pair ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) to get native person, vehicle, animal, package, and audio detections, plus custom zones, line crossing, and loitering — all inside Protect.
 
 - **Face recognition & Enhance Face** — *off by default*
   Recognize people on G4, G5, and paired third-party cameras directly in Protect's **Faces**, optionally use household names in captions (*"Alex walks up to the front door"*), and sharpen blurry face crops with **Enhance Face**. Unknown people stay unnamed.

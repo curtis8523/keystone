@@ -4,8 +4,31 @@ import numpy as np
 from PIL import Image
 
 from keystone_perception import DetectorConfig, MotionDiffDetector
-from keystone_perception.motion_detector import track_displacement
+from keystone_perception.motion_detector import _clean, _components, track_displacement
 from keystone_perception.reflection import _reflection_indices
+
+
+def test_motion_components_join_overlaps_but_not_diagonals():
+    mask = np.array([
+        [1, 1, 0, 1, 0, 1],
+        [0, 1, 1, 1, 1, 0],
+        [1, 0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 0, 0],
+        [1, 1, 1, 1, 1, 1],
+    ], dtype=bool)
+    assert _components(mask) == [
+        (0, 0, 5, 3, 8), (5, 0, 6, 1, 1), (0, 2, 1, 3, 1), (0, 4, 6, 5, 6),
+    ]
+    assert _components(np.zeros_like(mask)) == []
+
+
+def test_motion_cleanup_preserves_border_subjects_and_removes_speckles():
+    mask = np.zeros((7, 8), dtype=bool)
+    mask[:2, :2] = mask[-3:, -3:] = True
+    noisy = mask.copy()
+    noisy[3, 3] = True
+    np.testing.assert_array_equal(_clean(noisy), mask)
+    assert noisy[3, 3]
 
 
 def _scene(square_x: int | None, *, brightness: int = 0, size=(320, 180)) -> bytes:

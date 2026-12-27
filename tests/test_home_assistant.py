@@ -156,6 +156,8 @@ def test_manifest_defaults_memory_profile_to_balanced():
     assert manifest["schema"]["embeddings_model"] == "list(openai-vit-l-14|laion-vit-l-14)"
     assert "acceleration" not in manifest["options"]
     assert manifest["schema"]["acceleration"] == "list(auto|cpu|disabled)?"
+    assert "log_level" not in manifest["options"]
+    assert manifest["schema"]["log_level"] == "list(DEBUG|INFO|WARNING|ERROR)?"
     assert set(manifest["schema"]) <= set(translations["configuration"])
 
 
@@ -235,6 +237,41 @@ def test_acceleration_option_environment_and_effective_config(
 def test_unknown_acceleration_reports_the_option(value):
     with pytest.raises(ValueError, match="acceleration"):
         app_environment({"controller_ip": CONSOLE_IP, "acceleration": value})
+
+
+@pytest.mark.parametrize(
+    ("options", "saved_level", "expected_level"),
+    [
+        ({}, "WARNING", "WARNING"),
+        ({"log_level": " "}, "DEBUG", "DEBUG"),
+        ({"log_level": None}, "ERROR", "ERROR"),
+        ({}, None, "INFO"),
+        ({"log_level": " DEBUG "}, "INFO", "DEBUG"),
+        ({"log_level": "INFO"}, "WARNING", "INFO"),
+        ({"log_level": "WARNING", "vision_provider": "openvino"}, "DEBUG", "WARNING"),
+        ({"log_level": "ERROR", "vision_provider": "disabled"}, "INFO", "ERROR"),
+    ],
+)
+def test_log_level_option_environment_and_effective_config(
+    options, saved_level, expected_level, tmp_path, monkeypatch
+):
+    env = app_environment({"controller_ip": CONSOLE_IP, **options})
+    monkeypatch.delenv("KEYSTONE_LOG_LEVEL", raising=False)
+    if (options.get("log_level") or "").strip():
+        assert env["KEYSTONE_LOG_LEVEL"] == expected_level
+        monkeypatch.setenv("KEYSTONE_LOG_LEVEL", env["KEYSTONE_LOG_LEVEL"])
+    else:
+        assert "KEYSTONE_LOG_LEVEL" not in env
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(f"log_level: {saved_level}\n" if saved_level else "{}", encoding="utf-8")
+    assert load_config(cfg_path).log_level == expected_level
+
+
+def test_unknown_log_level_reports_the_option_without_the_value():
+    with pytest.raises(ValueError, match="log_level") as exc:
+        app_environment({"controller_ip": CONSOLE_IP, "log_level": "invalid-level"})
+    assert "invalid-level" not in str(exc.value)
 
 
 def test_app_requests_gpu_access():

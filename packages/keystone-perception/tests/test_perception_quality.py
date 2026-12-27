@@ -2,6 +2,7 @@
 
 import json
 from io import BytesIO
+from unittest.mock import AsyncMock
 
 import aiohttp
 import numpy as np
@@ -500,10 +501,12 @@ class FlakySession:
         self.replies = list(replies)
         self.drop_first = drop_first
         self.posts = 0
+        self.redirect_options: list[bool] = []
         self.returned: list[Reply] = []
 
-    async def post(self, url, json, headers):
+    async def post(self, url, json, headers, *, allow_redirects=True):
         self.posts += 1
+        self.redirect_options.append(allow_redirects)
         if self.drop_first and self.posts == 1:
             raise aiohttp.ServerDisconnectedError()
         item = self.replies.pop(0)
@@ -539,11 +542,43 @@ class Reply:
 CAT = {"result": [{"label": "cat", "score": 0.9, "box": {"xmin": 40, "ymin": 40, "xmax": 80, "ymax": 80}}]}
 
 
+@pytest.mark.parametrize("status", [300, 304, 307, 308, 399])
+@pytest.mark.parametrize("label", ["Anthropic", "OpenAI-compatible"])
+async def test_vision_refuses_redirects_before_reading_body(label, status):
+    client = VisionClient(VisionConfig())
+    session = AsyncMock(closed=False)
+    client._session = session
+    reply = session.post.return_value
+    reply.__aenter__.return_value = reply
+    reply.status = status
+    reply.headers = {"Location": "redirect-target"}
+    reply.text.return_value = "response-body"
+    payload = {"input": "request-data"}
+
+    with pytest.raises(RuntimeError) as error:
+        if label == "OpenAI-compatible":
+            await client._post_openai("endpoint", payload, {}, None, fallback_url="fallback")
+        else:
+            await client._post_json(label, "endpoint", payload)
+
+    assert str(error.value) == (
+        f"{label} HTTP {status}: redirect refused. "
+        "Set vision.base_url to the API base URL that serves requests directly."
+    )
+    session.post.assert_awaited_once()
+    assert session.post.await_args.kwargs["allow_redirects"] is False
+    reply.text.assert_not_awaited()
+    reply.json.assert_not_awaited()
+    reply.__aexit__.assert_awaited_once()
+    assert client.auth_error is None
+
+
 async def test_workers_ai_calls_retry_a_dropped_connection_once():
     session = FlakySession((200, CAT))
     detector = WorkersAiDetrDetector(base_url="http://ai.test/run", session=session)
     [[box]] = await detector.detect([_jpeg((400, 200))])
     assert session.posts == 2 and box.label == "animal"
+    assert session.redirect_options == [True, True]
 
 
 async def test_workers_ai_vlm_retries_429_and_503_with_backoff(monkeypatch):
@@ -575,6 +610,7 @@ async def test_workers_ai_vlm_retries_429_and_503_with_backoff(monkeypatch):
     result = await client.describe([_jpeg()], summary_only=True, mode="live_fast")
     assert result.description == "Black sedan passes the gate."
     assert session.posts == 3
+    assert session.redirect_options == [False, False, False]
     assert [r.released for r in session.returned] == [True, True, False]
     assert len(delays) == 2
     assert 0.4 <= delays[0] <= 0.6

@@ -13,7 +13,7 @@ from dataclasses import replace
 from io import BytesIO
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 from .config import DetectorConfig
 from .reflection import EXPOSURE_GRID_SHAPE, exposure_gain
@@ -43,35 +43,49 @@ def _luma_grid(image: bytes, grid: tuple[int, int]) -> np.ndarray:
 
 
 def _clean(mask: np.ndarray) -> np.ndarray:
-    """Remove single-cell noise, then close small gaps inside a subject."""
-    img = Image.fromarray(mask.astype(np.uint8) * 255)
-    img = img.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
-    return np.asarray(img) > 0
+    """Apply a 3x3 minimum then maximum, preserving cells along the image edges."""
+    for combine in (np.logical_and, np.logical_or):
+        # A square footprint separates into horizontal and vertical passes.
+        horizontal = mask.copy()
+        combine(mask[:, :-1], mask[:, 1:], out=horizontal[:, 1:])
+        combine(horizontal[:, :-1], mask[:, 1:], out=horizontal[:, :-1])
+        mask = horizontal.copy()
+        combine(horizontal[:-1], horizontal[1:], out=mask[1:])
+        combine(mask[:-1], horizontal[1:], out=mask[:-1])
+    return mask
 
 
 def _components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     """Return (x1, y1, x2, y2, cells) for each 4-connected region of ``mask``."""
-    seen = np.zeros_like(mask, dtype=bool)
-    rows, cols = mask.shape
-    found: list[tuple[int, int, int, int, int]] = []
-    for y0, x0 in zip(*np.nonzero(mask), strict=True):
-        if seen[y0, x0]:
-            continue
-        seen[y0, x0] = True
-        stack = [(int(y0), int(x0))]
-        x1 = x2 = int(x0)
-        y1 = y2 = int(y0)
-        cells = 0
-        while stack:
-            y, x = stack.pop()
-            cells += 1
-            x1, x2, y1, y2 = min(x1, x), max(x2, x), min(y1, y), max(y2, y)
-            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
-                if 0 <= ny < rows and 0 <= nx < cols and mask[ny, nx] and not seen[ny, nx]:
-                    seen[ny, nx] = True
-                    stack.append((ny, nx))
-        found.append((x1, y1, x2 + 1, y2 + 1, cells))
-    return found
+    # Each pair of transitions bounds one horizontal run of foreground pixels.
+    ys, xs = np.nonzero(np.diff(mask, axis=1, prepend=False, append=False))
+    runs = list(zip(ys[::2].tolist(), xs[::2].tolist(), xs[1::2].tolist(), strict=True))
+    parents = list(range(len(runs)))
+
+    def root(i: int) -> int:
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    # Only overlaps on the row above connect runs. A wide run can join several
+    # components. Keep the earliest run as root to preserve discovery order.
+    above = 0
+    for i, (y, left, right) in enumerate(runs):
+        while runs[above][0] < y - 1 or (runs[above][0] == y - 1 and runs[above][2] <= left):
+            above += 1
+        j = above
+        while runs[j][0] == y - 1 and runs[j][1] < right:
+            a, b = root(i), root(j)
+            parents[max(a, b)] = min(a, b)
+            j += 1
+
+    boxes: dict[int, tuple[int, int, int, int, int]] = {}
+    for i, (y, left, right) in enumerate(runs):
+        label = root(i)
+        x1, y1, x2, _, cells = boxes.get(label, (left, y, right, y + 1, 0))
+        boxes[label] = (min(x1, left), y1, max(x2, right), y + 1, cells + right - left)
+    return list(boxes.values())
 
 
 def _center_y(box: BoundingBox) -> float:

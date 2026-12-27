@@ -72,6 +72,7 @@ from .aiport_detector import (
     parse_protect_zones,
 )
 from .aiport_flv import (
+    RTSP_INPUT_OPTIONS,
     FlvStreamRelay,
     LocalFlvSubscription,
     MotionVideoBuffer,
@@ -86,6 +87,7 @@ from .auth import (
     hash_password_sync,
     is_controller_peer,
     matches_controller_hosts,
+    normalize_ip,
     resolve_controller_ips,
     verify_credential_sync,
 )
@@ -114,6 +116,7 @@ from .tls import (
     build_client_ssl_context,
     build_server_ssl_context,
     ensure_device_certificate,
+    format_endpoint,
     load_or_pin_fingerprint,
 )
 from .worker import ACTIVITY_MAX_ITEMS, append_activity
@@ -496,6 +499,54 @@ _URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
 _LOCAL_FLV_INPUT = ("-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0")
 
 
+def _valid_stream_url(stream_url: object) -> bool:
+    # Check the original string before urlsplit strips whitespace and control characters.
+    if not isinstance(stream_url, str) or not stream_url.isprintable() or " " in stream_url:
+        return False
+    try:
+        parsed = urlsplit(stream_url)
+        host = parsed.hostname
+        if parsed.scheme not in {"rtsp", "rtsps"} or not host:
+            return False
+        if parsed.netloc.endswith(":") or parsed.port == 0:
+            return False
+        if ":" in host or ("." in host and re.fullmatch(r"[0-9.]+", host)):
+            return normalize_ip(host) is not None
+        name = host.encode("idna").decode("ascii").removesuffix(".")
+        return len(name) <= 253 and all(
+            re.fullmatch(r"(?!-)[\w-]{1,63}(?<!-)", label) for label in name.split(".")
+        )
+    except ValueError:
+        return False
+
+
+def _resolve_pairing_stream(
+    payload: dict[str, Any], *, onvif: bool, restream_tls: bool,
+) -> tuple[str, dict[str, Any] | None] | None:
+    """Resolve the transport and the original Protect fields reported by GetStreamList."""
+    stream_url = payload.get("streamUrl", "")
+    if "streamUrl" in payload and not _valid_stream_url(stream_url):
+        return None
+
+    keys = ("ip", "port", "uri")
+    if onvif or not any(key in payload for key in keys):
+        return stream_url, None
+
+    # Protect can supply both forms. Even when the URL wins, the saved fields must be valid.
+    host, port, uri = (payload.get(key) for key in keys)
+    if not isinstance(host, str) or any(c in host for c in "/?#@\\"):
+        return None
+    if not isinstance(uri, str) or not uri:
+        return None
+    if not re.fullmatch(r"[0-9]{1,5}", str(port)) or not 1 <= int(port) <= 65535:
+        return None
+    scheme, input_port = ("rtsps", PROTECT_RTSPS_PORT) if restream_tls else ("rtsp", int(port))
+    restream = f"{scheme}://{format_endpoint(host, input_port)}/{uri}"
+    if not _valid_stream_url(restream):
+        return None
+    return stream_url or restream, {"ip": host, "port": port, "uri": uri}
+
+
 def _analyzer_scale(max_width: int, *, vaapi: bool) -> str:
     width = max(2, int(max_width))
     width -= width % 2
@@ -595,7 +646,7 @@ def build_analyzer_ffmpeg_args(
         "error",
         *([] if stdin_flv or replay else [
             # Avoid +nobuffer: it breaks VA-API HEVC filtergraphs and MJPEG color-range negotiation.
-            "-rtsp_transport", "tcp", "-probesize", "1000000", "-analyzeduration", "2000000",
+            *RTSP_INPUT_OPTIONS, "-probesize", "1000000", "-analyzeduration", "2000000",
         ]),
         "-threads",
         str(decode_threads),
@@ -655,21 +706,25 @@ def build_analyzer_ffmpeg_args(
     return args
 
 
-def iter_jpeg_frames(buf: bytearray) -> Iterator[bytes]:
-    """Pop complete JPEGs off the front of an image2pipe buffer, leaving any partial frame."""
+def iter_jpeg_frames(buf: bytearray, chunk: bytes = b"") -> Iterator[bytes]:
+    """Read a full buffer, or append a chunk to the partial tail of a previous read."""
+    # A two-byte end marker may straddle reads. The rest of the old tail was already scanned.
+    start = len(buf) - 1 if chunk else 0
+    buf.extend(chunk)
     while True:
         soi = buf.find(b"\xff\xd8")
         if soi == -1:
             if len(buf) > 2:
                 del buf[:-2]
             return
-        eoi = buf.find(b"\xff\xd9", soi + 2)
+        eoi = buf.find(b"\xff\xd9", max(soi + 2, start))
         if eoi == -1:
             if soi > 0:
                 del buf[:soi]
             return
-        frame = bytes(buf[soi : eoi + 2])
+        frame = bytes(memoryview(buf)[soi : eoi + 2])
         del buf[: eoi + 2]
+        start = 0
         yield frame
 
 
@@ -787,8 +842,7 @@ class _AnalyzerFrameReader:
                     buf.clear()
                     self._arrived.set()
                     continue
-                buf.extend(chunk)
-                for frame in iter_jpeg_frames(buf):
+                for frame in iter_jpeg_frames(buf, chunk):
                     frame_index += 1
                     sample = _AnalyzerFrame.capture(
                         frame_index, frame, clocks, local=self._local, detect_fps=self._detect_fps,
@@ -919,8 +973,7 @@ class AnalyzerSnapshotFrames:
         buf = bytearray()
         try:
             while chunk := await stream.read(262144):
-                buf.extend(chunk)
-                for frame in iter_jpeg_frames(buf):
+                for frame in iter_jpeg_frames(buf, chunk):
                     self._count += 1
                     self.latest = frame
                     if self._count >= self._next or self._count == self._retained:
@@ -937,7 +990,7 @@ class AnalyzerSnapshotFrames:
 
 
 class AiPortService:
-    """Emulates a native UniFi UP AI PORT X (0xa5f5) supporting up to 10x 1080p ONVIF cameras."""
+    """Emulates a UniFi UP AI PORT X (0xa5f5). Protect checks capacity before requesting a stream."""
 
     def __init__(
         self,
@@ -1996,6 +2049,7 @@ class AiPortService:
                         await asyncio.gather(*owned, return_exceptions=True)
                 finally:
                     self._ws = None
+                    self._pending_time_sync.clear()
                     self.connected = False
                     self.authenticated = False
                     self._motion_policies.clear()
@@ -2007,6 +2061,8 @@ class AiPortService:
             await asyncio.sleep(30.0)
             if self._ws is None or self._ws.closed:
                 return
+            # A reply older than a full polling interval is no longer a useful clock sample.
+            self._pending_time_sync.clear()
             t0 = int(time.time() * 1000)
             mid = await self._send_msg("ubnt_avclient_timeSync", {}, response_expected=True)
             if mid:
@@ -2414,22 +2470,7 @@ class AiPortService:
         With ``aiport.restream_tls`` the same token is pulled from Protect's RTSPS restream
         on 7441, so the camera video is encrypted between Protect and Keystone.
         """
-        keys = ("ip", "port", "uri")
-        source = {k: payload[k] for k in keys} if all(payload.get(k) for k in keys) else None
-        if source and not payload.get("streamUrl"):
-            host = str(source["ip"])
-            if ":" in host:
-                host = f"[{host}]"
-            if self.config.aiport.restream_tls:
-                scheme, port = "rtsps", PROTECT_RTSPS_PORT
-            else:
-                scheme, port = "rtsp", source["port"]
-            payload = {**payload, "streamUrl": f"{scheme}://{host}:{port}/{source['uri']}"}
-        reply = await self._handle_onvif_stream_control(payload, onvif=False)
-        cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
-        if cam is not None and source:
-            cam.ui_source = source
-        return reply
+        return await self._handle_onvif_stream_control(payload, onvif=False)
 
     async def _handle_onvif_stream_control(
         self, payload: dict[str, Any], *, onvif: bool = True
@@ -2438,7 +2479,13 @@ class AiPortService:
         if not dev_id:
             return {"status": "error", "description": "missing deviceID"}
 
-        stream_url = str(payload.get("streamUrl") or "")
+        resolved = _resolve_pairing_stream(
+            payload, onvif=onvif, restream_tls=self.config.aiport.restream_tls,
+        )
+        if resolved is None:
+            LOG.warning("AI Port rejected an invalid RTSP or RTSPS stream URL")
+            return {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
+        stream_url, ui_source = resolved
         if not stream_url:
             return {"status": "error", "description": "missing streamUrl"}
 
@@ -2466,8 +2513,7 @@ class AiPortService:
             cam.stopping_pipelines = False
 
         cam.ui_stream = not onvif
-        if onvif:
-            cam.ui_source = None
+        cam.ui_source = ui_source
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
         cam.camera_motion_selected = (
             cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
@@ -2870,6 +2916,8 @@ class AiPortService:
             hardware_decode=hardware_decode,
             cqp=qp if rc_mode == "cqp" else None,
             fallback_cqp=qp if rc_mode == "bitrate" else None,
+            bitrate_kbps=self.config.aiport.transcode_bitrate_kbps,
+            maxrate_kbps=self.config.aiport.transcode_maxrate_kbps,
         )
 
     @staticmethod
@@ -3281,7 +3329,7 @@ class AiPortService:
             )
             input_args = (
                 ["-f", "flv", "-i", "pipe:0"] if keyframe is not None
-                else ["-rtsp_transport", "tcp", "-i", cam.stream_url]
+                else [*RTSP_INPUT_OPTIONS, "-i", cam.stream_url]
             )
             proc = await asyncio.create_subprocess_exec(
                 self.config.ffmpeg_path, "-nostdin", "-loglevel", "error",
@@ -3832,7 +3880,7 @@ class AiPortService:
             try:
                 input_args = (
                     _LOCAL_FLV_INPUT if local is not None
-                    else ["-rtsp_transport", "tcp", "-i", cam.stream_url]
+                    else [*RTSP_INPUT_OPTIONS, "-i", cam.stream_url]
                 )
                 args = [
                     self.config.ffmpeg_path,
@@ -4481,7 +4529,10 @@ class AiPortService:
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
-        motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
+        motion_gate = MotionGate(
+            threshold=self.config.aiport.motion_threshold,
+            jpeg_draft=self.config.aiport.motion_jpeg_draft,
+        )
         zero_frame_failures = 0
         midstream_hw_failures: deque[float] = deque()
         next_exit_warning_at = float("-inf")
@@ -4695,12 +4746,11 @@ class AiPortService:
                         chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
                         samples = ()
                         if chunk:
-                            buf.extend(chunk)
                             samples = (
                                 _AnalyzerFrame.capture(
                                     index, frame, arrival_clocks, local=local, detect_fps=detect_fps,
                                 )
-                                for index, frame in enumerate(iter_jpeg_frames(buf), frames_this_run + 1)
+                                for index, frame in enumerate(iter_jpeg_frames(buf, chunk), frames_this_run + 1)
                             )
                     if local is not None and local.overflowed:
                         break
@@ -5071,9 +5121,16 @@ class AiPortService:
                 if camera_clock is not None and frames_this_run == 0:
                     details = type(exc).__name__
                 else:
-                    details = redact_credentials(failure) or type(exc).__name__
+                    details = redact_stream_urls(failure, stream_url=cam.stream_url) or type(exc).__name__
+                if local is not None:
+                    source = "local-flv"
+                    flags = f" initialized={local.initialized} live={local.live}"
+                else:
+                    source = "motion-replay" if replay is not None else "direct-rtsp"
+                    flags = ""
                 LOG.warning(
-                    "AI Port analyzer for %s interrupted (%s)", cam.device_id, details
+                    "AI Port analyzer for %s interrupted (%s) input=%s frames=%d%s",
+                    cam.device_id, details, source, frames_this_run, flags,
                 )
             finally:
                 # The relay keeps recording during process cleanup. Count only live input or an

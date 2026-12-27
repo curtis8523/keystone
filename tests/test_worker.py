@@ -1,11 +1,12 @@
 import asyncio
 import logging
+import shutil
 import time
 from contextlib import asynccontextmanager, closing
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
@@ -23,7 +24,9 @@ from keystone.wildlife import WildlifeResult
 from keystone.worker import (
     MediaClip,
     MediaFetchError,
+    MediaTooLargeError,
     WorkerService,
+    _max_embedding_similarity,
     caption_evidence,
     count_person_trackers,
     event_detection_types,
@@ -31,6 +34,15 @@ from keystone.worker import (
 )
 
 VECTOR = [1.0] + [0.0] * 767
+
+
+def test_multi_view_similarity_ignores_invalid_pairs_and_reuses_non_unit_views():
+    queries = [[], [0.0, 3.0], [4.0, 0.0]]
+    assert _max_embedding_similarity(queries, [[3.0, 4.0], [-1.0, 0.0]]) == pytest.approx(0.8)
+    assert _max_embedding_similarity(queries, []) == -1.0
+    assert _max_embedding_similarity(queries, [[], [1.0]]) == -1.0
+    assert _max_embedding_similarity(queries, [[0.0, 0.0]]) == 0.0
+    assert _max_embedding_similarity(queries, [[-3.0, -4.0]]) == pytest.approx(-0.6)
 
 
 @pytest.fixture
@@ -146,6 +158,56 @@ EXPORT_PATH = "/internal/aiprocessors/video/export"
 EXPORT_URL = f"{EXPORT_PATH}?camera=cam&start={EXPORT_START}&end={EXPORT_START + 15_000}&format=ubv"
 
 
+def mock_media_response(worker, body, declared):
+    worker.config.controller.media_max_bytes = 64
+    worker._export_retry_delays = (0.0, 0.0)
+    worker._session = MagicMock()
+    headers = {"x-start-timestamp": str(EXPORT_START)}
+    if declared is not None:
+        headers["Content-Length"] = str(declared)
+    response = MagicMock(status=200, headers=headers, content_length=declared)
+    response.read = AsyncMock(return_value=body)
+
+    async def chunks():
+        yield body[:32]
+        yield body[32:]
+
+    response.content.iter_chunked.return_value = chunks()
+    worker._session.get.return_value.__aenter__.return_value = response
+    return response
+
+
+@pytest.mark.parametrize("declared", [64, None])
+async def test_fetch_media_at_limit(worker, declared):
+    body = b"a" * 32 + b"b" * 32
+    response = mock_media_response(worker, body, declared)
+    data, headers = await worker._fetch_media(EXPORT_URL)
+    assert type(data) is bytes and data == body
+    assert headers is response.headers
+
+
+@pytest.mark.parametrize("declared", [65, None, 32])
+async def test_fetch_media_rejects_oversize_without_retry(worker, declared):
+    response = mock_media_response(worker, b"x" * 65, declared)
+    url = f"https://user:secret@192.0.2.1{EXPORT_URL}"
+    with pytest.raises(MediaTooLargeError, match="64 bytes") as error:
+        await worker._fetch_media(url)
+    assert all(part not in str(error.value) for part in ("192.0.2.1", "secret", EXPORT_PATH, "camera="))
+    worker._session.get.assert_called_once()
+    response.read.assert_not_awaited()
+    if declared == 65:
+        response.content.iter_chunked.assert_not_called()
+
+
+async def test_fetch_media_retries_video_404_before_size_check(worker):
+    response = mock_media_response(worker, b"ok", 2)
+    missing = MagicMock(status=404, content_length=65)
+    worker._session.get.return_value.__aenter__.side_effect = [missing, response]
+    assert await worker._fetch_media(EXPORT_URL) == (b"ok", response.headers)
+    missing.read.assert_not_called()
+    missing.content.iter_chunked.assert_not_called()
+
+
 @pytest.fixture
 def seeks(monkeypatch):
     """Stand in for ffmpeg and record where each frame extraction seeks to."""
@@ -179,6 +241,43 @@ def test_export_lead_seconds(first_frame, lead):
     assert export_lead_seconds("/internal/files/image", headers) == 0.0
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+@pytest.mark.parametrize("variable_rate", [False, True])
+async def test_nearby_caption_frames_match_separate_seeks(worker, tmp_path, variable_rate):
+    worker.config.ffmpeg_path = "ffmpeg"
+    del worker._extract_frame
+    path = tmp_path / "input.mp4"
+    args = [
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+        "-i", "testsrc2=size=320x180:rate=30:duration=3",
+    ]
+    if variable_rate:
+        args.extend(["-vf", "select='mod(n,3)'", "-fps_mode", "vfr"])
+    proc = await asyncio.create_subprocess_exec(
+        *args, "-c:v", "mpeg4", "-video_track_timescale", "600", str(path),
+    )
+    assert await proc.wait() == 0
+    clip = MediaClip(path.read_bytes())
+    clip.lead_s = -0.3 if variable_rate else 0.45
+    times = [1250, 1623, 2000]
+    details = frozenset({1623})
+    frames = await worker._nearby_caption_frames(clip, 1000, times, details)
+    for ts in times:
+        assert frames[ts] == await worker._caption_frame(clip, (ts - 1000) / 1000, ts in details)
+
+    # At 600 ticks/s, rounding both a fractional seek and a relative trim can
+    # put the second request on the 1400 ms frame instead of the following one.
+    clip.lead_s = 0.0
+    frames = await worker._nearby_caption_frames(clip, 0, [1004, 1401], frozenset())
+    for ts in (1004, 1401):
+        assert frames[ts] == await worker._extract_frame(clip, ts / 1000)
+
+    # Do not attach detection boxes to a substitute frame from the end of the clip.
+    frames = await worker._nearby_caption_frames(clip, 1000, [3100, 4500], frozenset())
+    assert list(frames) == [3100]
+    assert await worker._nearby_caption_frames(clip, 1000, [1000, 3500], frozenset()) == {}
+
+
 async def test_only_video_exports_carry_a_lead(worker):
     del worker._fetch_bytes
     worker._fetch_media = AsyncMock(
@@ -197,6 +296,27 @@ async def test_extract_frame_seeks_from_the_clips_first_frame(worker, seeks):
     await worker._extract_frame(late, 4.5)
     await worker._extract_frame(b"mp4", 2.0)
     assert seeks == ["0.000", "1.500", "2.000"]
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_cancelled_frame_extraction_reaps_decoder(worker, monkeypatch, stalled):
+    del worker._extract_frame
+    proc = Mock(returncode=None)
+    proc.communicate = AsyncMock(side_effect=asyncio.CancelledError)
+
+    async def wait():
+        if stalled and not proc.kill.called:
+            raise TimeoutError
+        proc.returncode = -9 if stalled else -15
+        return proc.returncode
+
+    proc.wait = AsyncMock(side_effect=wait)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    with pytest.raises(asyncio.CancelledError):
+        await worker._extract_frame(b"mp4", 1.0)
+    proc.terminate.assert_called_once()
+    assert proc.kill.call_count == int(stalled)
+    assert proc.wait.await_count == (2 if stalled else 1)
 
 
 async def test_end_of_clip_fallback_is_only_a_wide_view(worker, monkeypatch):
@@ -1348,6 +1468,22 @@ async def test_video_notification_uses_event_start_and_middle_frame(worker, has_
     assert notification["thumbnail_jpeg"] == frames[1]
 
 
+async def test_video_caption_retries_only_missing_batch_frames(worker):
+    worker.config.vision.max_frames = 3
+    worker.config.embeddings.enabled = False
+    start = EXPORT_START
+    times = [start + ms for ms in (1000, 1500, 2000)]
+    body = caption_request("evt")["payload"]
+    body.update(start=start, end=start + 4000, keyMoments=times, thumbnailMeta=[], reqUrl=EXPORT_URL)
+    worker._nearby_caption_frames = AsyncMock(return_value={times[0]: b"first", times[2]: b"last"})
+    worker._extract_frame.return_value = b"middle"
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker._extract_frame.assert_awaited_once_with(b"media", 1.5)
+    assert worker.vision.describe.await_args.args[0] == [b"first", b"middle", b"last"]
+
+
 async def test_video_caption_preserves_key_moments_when_start_missing_from_payload_and_url(worker):
     worker.config.vision.max_frames = 1
     worker.config.embeddings.enabled = False
@@ -2159,6 +2295,31 @@ async def test_playback_extends_export_without_shifting_caption(worker, seeks):
     assert f"start={EXPORT_START - 3000}" in worker._fetch_media.await_args.args[0]
     worker.event_clips.put.assert_called_once_with("evt", EXPORT_START - 4000, b"mp4")
     assert seeks == ["7.000"]
+
+
+@pytest.mark.parametrize("original_lead", [1000, 3000])
+async def test_oversize_playback_falls_back_only_to_a_different_export(worker, seeks, original_lead):
+    del worker._fetch_bytes, worker._extract_frame
+    worker.event_clips = Mock()
+    original = EXPORT_START - original_lead
+    response = mock_media_response(worker, b"mp4", 3)
+    oversized = MagicMock(status=200, content_length=65)
+    worker._session.get.return_value.__aenter__.side_effect = [oversized, response]
+    payload = {
+        "ramType": "video", "reqUrl": EXPORT_URL.replace(str(EXPORT_START), str(original)),
+        "resUrl": "/result", "camera": "cam", "event": "evt", "start": EXPORT_START,
+        "end": EXPORT_START + 15_000, "keyMoments": [EXPORT_START + 3000],
+    }
+    if original_lead == 3000:
+        with pytest.raises(MediaTooLargeError, match="64 bytes"):
+            await execute(worker, "recognizeKeyFrames", payload)
+        worker._session.get.assert_called_once()
+    else:
+        await execute(worker, "recognizeKeyFrames", payload)
+        assert [export_window(c.args[0]) for c in worker._session.get.call_args_list] == [
+            (EXPORT_START - 3000, EXPORT_START + 15_000), (original, EXPORT_START + 15_000),
+        ]
+        worker._post_ram_callback.assert_awaited_once()
 
 
 @pytest.mark.parametrize("reason", ["rejected", "stalled", "tight_deadline"])

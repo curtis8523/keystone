@@ -31,6 +31,7 @@ from keystone import aiport, aiport_flv, hw_probe
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_basic_motion import BasicMotionPolicy
 from keystone.aiport_detector import (
+    MOTION_GRID_SHAPE,
     Detection,
     MotionGate,
     SmartDetectTracker,
@@ -410,6 +411,34 @@ def test_tracker_clamps_small_stream_regression_when_wall_time_advances():
     assert moving["edgeType"] == "moving"
     assert moving["clockWall"] == 1_000_500
     assert moving["clockStream"] == enter["clockStream"] == 1000
+
+
+def test_motion_jpeg_draft_is_opt_in(tmp_path):
+    assert not Config().aiport.motion_jpeg_draft
+    path = tmp_path / "config.yaml"
+    path.write_text("aiport:\n  motion_jpeg_draft: true\n")
+    assert load_config(path, use_env=False).aiport.motion_jpeg_draft
+    path.write_text('aiport:\n  motion_jpeg_draft: "false"\n')
+    assert not load_config(path, use_env=False).aiport.motion_jpeg_draft
+    path.write_text("aiport:\n  motion_jpeg_draft: invalid\n")
+    with pytest.raises(ValueError, match="motion_jpeg_draft"):
+        load_config(path, use_env=False)
+
+
+def test_motion_jpeg_draft_keeps_grid_size_and_default_pixels():
+    rng = np.random.default_rng(42)
+    jpeg = _encode_jpeg(Image.fromarray(rng.integers(0, 256, (540, 960, 3), dtype=np.uint8)))
+    size = MOTION_GRID_SHAPE[::-1]
+    with Image.open(BytesIO(jpeg)) as image:
+        expected = image.resize(size, Image.Resampling.BILINEAR).convert("L")
+    standard = MotionGate()
+    fast = MotionGate(jpeg_draft=True)
+    for gate in (standard, fast):
+        assert gate.has_motion(jpeg)
+        assert not gate.has_motion(jpeg)
+        assert gate._prev.shape == MOTION_GRID_SHAPE
+    np.testing.assert_array_equal(standard._prev, expected)
+    assert not np.array_equal(fast._prev, standard._prev)
 
 
 def test_motion_gate_and_smart_detect_tracker_lifecycle():
@@ -4030,6 +4059,29 @@ async def test_videotoolbox_auto_selection_and_status(tmp_path, monkeypatch):
     assert status["vaapiActive"] is True
 
 
+@pytest.mark.parametrize(
+    ("error", "details"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (OSError("rtsp://user:secret@192.0.2.10/path-key?token=example-token"), "rtsp://192.0.2.10/***"),
+    ],
+)
+async def test_analyzer_direct_rtsp_interruption_after_frame(tmp_path, monkeypatch, caplog, error, details):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.acceleration.ffmpeg_hwaccel = "none"
+    proc = _fake_ffmpeg_proc()
+    proc.stdout = SimpleNamespace(read=AsyncMock(side_effect=[_make_jpeg(), error]))
+    launch = AsyncMock(side_effect=[proc, asyncio.CancelledError])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    assert f"AI Port analyzer for GATE interrupted ({details}) input=direct-rtsp frames=1" in caplog.messages
+
+
 async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
@@ -4062,6 +4114,7 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
         ("live_timeout", True),  # Live video keeps arriving but the decoder never outputs a frame.
         ("relay_restart", False),  # The upstream restarted; no fault with hardware decode.
         ("cached_gop_timeout", False),  # Only the cached GOP arrived; the camera's video may have stalled.
+        ("no_gop_timeout", False),
         ("Input/output error", True),
         ("Broken pipe", True),
     ],
@@ -4081,7 +4134,8 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
         relay._avc_sequence = b"\x17\x00" + bytes(8)
         relay._gop = [(0, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), 0))]
 
-    cache_gop()
+    if decoder != "no_gop_timeout":
+        cache_gop()
     hw = []
     exit_error = decoder in {"Input/output error", "Broken pipe"}
 
@@ -4092,7 +4146,7 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
             raise OSError("test finished")
         assert args[args.index("-i") + 1] == "pipe:0"
         (sub,) = relay._local_subscribers
-        assert sub.initialized  # Bootstrapped with the relay's cached GOP.
+        assert sub.initialized is (decoder != "no_gop_timeout")
 
         async def read(_n):
             if decoder == "overflow":
@@ -4133,6 +4187,12 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
         assert "disabling VA-API" in caplog.text
         assert decoder in caplog.text
     assert "interrupted ()" not in caplog.text
+    if decoder in {"live_timeout", "cached_gop_timeout", "no_gop_timeout"}:
+        warning = (
+            "AI Port analyzer for GATE interrupted (TimeoutError) input=local-flv frames=0 "
+            f"initialized={decoder != 'no_gop_timeout'} live={decoder == 'live_timeout'}"
+        )
+        assert caplog.messages.count(warning) == 3
 
 
 @pytest.fixture
@@ -4213,6 +4273,9 @@ async def test_vaapi_fallback_with_onvif_motion_replay(vaapi_replay_camera, monk
         await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=3)
     assert backends == ["vaapi"] * 3 + [None if falls_back else "vaapi"]
     assert caplog.text.count("dropped the queued video") == int(failure == "overrun_after_frame")
+    if failure in {"live_timeout", "cached_timeout"}:
+        warning = "AI Port analyzer for GATE interrupted (TimeoutError) input=motion-replay frames=0"
+        assert caplog.messages.count(warning) == 3
 
 
 async def test_successful_replay_and_park_reset_vaapi_failures(vaapi_replay_camera, monkeypatch):
@@ -4346,7 +4409,7 @@ async def test_source_snapshot_decodes_4k_keyframe_from_shared_relay(tmp_path, m
             stderr = asyncio.StreamReader()
             stderr.feed_eof()
             return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
-        assert "-rtsp_transport" not in args
+        assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
         assert args[args.index("-i") + 1] == "pipe:0"
         return await launch(*args, **kwargs)
 
@@ -4384,15 +4447,16 @@ async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeyp
     launch = asyncio.create_subprocess_exec
 
     async def synthetic_source(*args, **kwargs):
-        start = args.index("-rtsp_transport")
-        assert args[start : start + 4] == ("-rtsp_transport", "tcp", "-i", cam.stream_url)
+        start = args.index("-protocol_whitelist")
+        end = args.index("-i") + 2
+        assert args[start:end] == (*aiport_flv.RTSP_INPUT_OPTIONS, "-i", cam.stream_url)
         return await launch(
             *args[:start],
             "-f",
             "lavfi",
             "-i",
             "color=blue:s=1920x1080",
-            *args[start + 4 :],
+            *args[end:],
             **kwargs,
         )
 
@@ -5398,8 +5462,12 @@ async def test_audio_vad_retries_immediately_on_planned_relay_audio_upgrade(tmp_
     monkeypatch.setattr(asyncio, "sleep", record_sleep)
     launches = 0
 
-    async def fake_exec(*_args, **_kwargs):
+    async def fake_exec(*args, **_kwargs):
         nonlocal launches
+        assert args[args.index("-f") : args.index("-i") + 2] == (
+            "-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0",
+        )
+        assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
         launches += 1
         stdout = asyncio.StreamReader()
         stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False)
@@ -5899,6 +5967,9 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
     cfg = Config(state_dir=tmp_path / "state", ffmpeg_path=str(fake_ffmpeg))
     for field, value in acceleration.items():
         setattr(cfg.acceleration, field, value)
+    if cfg.acceleration.ffmpeg_transcode_rc_mode == "cqp":
+        cfg.aiport.transcode_bitrate_kbps = 2250
+        cfg.aiport.transcode_maxrate_kbps = 3375
     cfg.resolve_defaults()
     device = cfg.acceleration.ffmpeg_device
     monkeypatch.setattr(aiport, "probe_vaapi_device", lambda path: path == device and device_available)
@@ -5920,6 +5991,7 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
         passthrough, *retries = map(json.loads, seen.read_text().splitlines())
         assert passthrough[passthrough.index("-c:v") + 1] == "copy"
         assert passthrough[passthrough.index("-fflags") + 1] == "+genpts+nobuffer"
+        assert not {"-b:v", "-maxrate"}.intersection(passthrough)
         assert AiPortService._local_flv_relay(cam) is None
         if expected_decode is None:
             assert retries == []
@@ -5962,14 +6034,21 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
 
 
 @pytest.mark.parametrize(
-    ("supported_modes", "cqp_succeeds"),
-    [pytest.param(b"CQP, ICQ", True, id="recovers"), pytest.param(b"CQP", False, id="stops")],
+    ("supported_modes", "cqp_succeeds", "rates", "expected_rates"),
+    [
+        pytest.param(b"CQP, ICQ", True, None, ("8M", "12M"), id="recovers"),
+        pytest.param(b"CQP", False, None, ("8M", "12M"), id="stops"),
+        pytest.param(b"CQP", True, (2250, 3375), ("2250k", "3375k"), id="custom-kbps"),
+        pytest.param(b"CQP", True, (2000, 3000), ("2M", "3M"), id="custom-mbps"),
+    ],
 )
 async def test_flv_relay_retries_vaapi_bitrate_with_cqp(
-    tmp_path: Path, monkeypatch, supported_modes, cqp_succeeds,
+    tmp_path: Path, monkeypatch, supported_modes, cqp_succeeds, rates, expected_rates,
 ):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.camera_clock = "CAM_HEVC"
+    if rates is not None:
+        cfg.aiport.transcode_bitrate_kbps, cfg.aiport.transcode_maxrate_kbps = rates
     cfg.acceleration.ffmpeg_transcode_qp = 29
     cfg.resolve_defaults()
     monkeypatch.setattr(aiport, "probe_vaapi_device", lambda _path: True)
@@ -6039,7 +6118,8 @@ async def test_flv_relay_retries_vaapi_bitrate_with_cqp(
         passthrough, bitrate, cqp, *reconnects = attempts
         assert reconnects == ([cqp] if cqp_succeeds else [])
         assert passthrough[passthrough.index("-c:v") + 1] == "copy"
-        assert bitrate[bitrate.index("-b:v") + 1] == "8M"
+        assert bitrate[bitrate.index("-b:v") + 1] == expected_rates[0]
+        assert bitrate[bitrate.index("-maxrate") + 1] == expected_rates[1]
         assert cqp[cqp.index("-rc_mode") + 1] == "CQP"
         assert cqp[cqp.index("-qp") + 1] == "29"
         assert "-b:v" not in cqp and "-maxrate" not in cqp
@@ -6148,6 +6228,7 @@ def test_aiport_status_reports_avc_incompatible_relay(tmp_path: Path, monkeypatc
 def aiport_pairing_service(tmp_path: Path, monkeypatch) -> AiPortService:
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.substream_discovery = False
+    cfg.aiport.camera_motion_events = "off"
     cfg.acceleration.enabled = False
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
     monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
@@ -6155,6 +6236,216 @@ def aiport_pairing_service(tmp_path: Path, monkeypatch) -> AiPortService:
     monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
     monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
     return svc
+
+
+@pytest.mark.parametrize("rpc", ["OnvifStreamControl", "UiStreamControl"])
+@pytest.mark.parametrize("url", [
+    *(f"{scheme}://camera.invalid/live" for scheme in ("http", "https", "file", "concat", "data", "pipe")),
+    "rtsp:///live",
+    "rtsp://camera.invalid:/live",
+    "rtsp://camera.invalid:0/live",
+    "rtsp://camera.invalid:65536/live",
+    "rtsp://viewer:dummy-password@camera.invalid:bad/dummy-token",
+    "rtsps://viewer:dummy-password@[2001:db8::1/dummy-token",
+    " rtsp://camera.invalid/live",
+    "rtsp://camera.invalid/live ",
+    "rtsp://camera.invalid/a\tb",
+    "rtsp://camera.invalid/a\nb",
+    "rtsp://camera.invalid/a\x00b",
+    "rtsp://camera.invalid/a\x7fb",
+    "rtsp://camera.invalid/a\u00a0b",
+])
+async def test_pairing_rejects_invalid_stream(aiport_pairing_service, caplog, rpc, url):
+    svc = aiport_pairing_service
+    with caplog.at_level(logging.WARNING, logger=aiport.__name__):
+        reply = await svc._dispatch_rpc(rpc, {
+            "streaming": True, "deviceID": "AABBCCDDEEFF", "streamUrl": url,
+        })
+    assert reply == {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
+    assert not svc._cameras
+    svc._sync_audio_vad.assert_not_awaited()
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+    assert "dummy-password" not in caplog.text and "dummy-token" not in caplog.text
+    assert url not in caplog.text
+
+
+@pytest.mark.parametrize("tls", [False, True])
+@pytest.mark.parametrize(("rpc", "update"), [
+    ("OnvifStreamControl", {"streamUrl": "rtsp://camera.invalid:bad/live"}),
+    ("OnvifStreamControl", {"streamUrl": "rtsp://viewer:dummy-password@camera..invalid/dummy-token"}),
+    ("UiStreamControl", {"streamUrl": "rtsps://camera..invalid/live"}),
+    ("UiStreamControl", {"ip": "camera..invalid", "port": 7447, "uri": "new"}),
+    ("UiStreamControl", {"ip": "192.0.2.2", "port": "bad", "uri": "new"}),
+    ("UiStreamControl", {"ip": "192.0.2.2", "port": 7447, "uri": "new\n"}),
+    ("UiStreamControl", {"ip": "192.0.2.2", "port": 7447, "uri": "new", "streamUrl": "rtsp:///"}),
+    ("UiStreamControl", {"ip": "192.0.2.2", "streamUrl": "rtsp://camera.invalid/live"}),
+    *[
+        ("UiStreamControl", {
+            "streamUrl": "rtsp://viewer:dummy-password@camera.invalid/live",
+            "ip": "192.0.2.2", "port": 7447, "uri": "dummy-token", **fields,
+        })
+        for fields in ({"port": 0}, {"port": "0"}, {"ip": "camera..invalid"}, {"uri": "bad\n"}, {"uri": ""})
+    ],
+])
+async def test_pairing_rejects_invalid_replacement(aiport_pairing_service, monkeypatch, caplog, tls, rpc, update):
+    svc = aiport_pairing_service
+    svc.config.aiport.restream_tls = tls
+    pair = {"streaming": True, "deviceID": "AABBCCDDEEFF"}
+    source = {"ip": "192.0.2.1", "port": "7447", "uri": "original"}
+    await svc._dispatch_rpc("UiStreamControl", {**pair, **source})
+    cam = svc._cameras[pair["deviceID"]]
+    relay = cam.relay
+    before = await svc._dispatch_rpc("GetStreamList", {})
+    stop = AsyncMock()
+    start = Mock()
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", stop)
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", start)
+    reply = await svc._dispatch_rpc(rpc, {**pair, **update, "audio": False, "width": 640})
+    assert reply == {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
+    assert "dummy-password" not in caplog.text and "dummy-token" not in caplog.text
+    assert await svc._dispatch_rpc("GetStreamList", {}) == before
+    assert svc._cameras[pair["deviceID"]] is cam
+    assert cam.ui_source == source and cam.relay is relay and cam.audio and cam.width == 1920
+    stop.assert_not_awaited()
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize("tls", [False, True])
+async def test_pairing_preserves_relay_and_updates_protect_details(aiport_pairing_service, tls):
+    svc = aiport_pairing_service
+    svc.config.aiport.restream_tls = tls
+    pair = {"streaming": True, "deviceID": "AABBCCDDEEFF"}
+    source = {"ip": "192.0.2.1", "port": "7447", "uri": "original"}
+    await svc._dispatch_rpc("UiStreamControl", {**pair, **source})
+    cam = svc._cameras[pair["deviceID"]]
+    relay = cam.relay
+    pair["streamUrl"] = cam.stream_url
+    before = await svc._dispatch_rpc("GetStreamList", {})
+    reply = await svc._dispatch_rpc("UiStreamControl", {**pair, **source, "port": 0})
+    assert reply["status"] == "error"
+    assert await svc._dispatch_rpc("GetStreamList", {}) == before
+    assert cam.relay is relay
+
+    updated = {"ip": "[2001:db8::1]", "port": 7447, "uri": "updated"}
+    reply = await svc._dispatch_rpc("UiStreamControl", {**pair, **updated})
+    assert reply["status"] == "started"
+    (entry,) = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert entry == {
+        "deviceID": pair["deviceID"], "points": 3, "type": "ui",
+        "streamUrl": pair["streamUrl"], **updated,
+    }
+    assert cam.relay is relay
+
+    reply = await svc._dispatch_rpc("UiStreamControl", pair)
+    assert reply["status"] == "started"
+    (entry,) = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert entry["streamUrl"] == pair["streamUrl"]
+    assert updated.keys().isdisjoint(entry)
+    assert cam.ui_source is None and cam.ui_stream
+    assert cam.relay is relay and relay.local_only
+
+
+@pytest.mark.parametrize(("tls", "fields"), [
+    (False, {"port": 0}),
+    (False, {"port": "7447/live"}),
+    (False, {"ip": "camera.invalid/"}),
+    (False, {"ip": 123}),
+    (False, {"uri": ["not-a-token"]}),
+    (True, {"port": "bad"}),
+    (True, {"port": 65536}),
+])
+async def test_pairing_rejects_invalid_protect_fields(aiport_pairing_service, tls, fields):
+    svc = aiport_pairing_service
+    svc.config.aiport.restream_tls = tls
+    reply = await svc._dispatch_rpc("UiStreamControl", {
+        "streaming": True, "deviceID": "AABBCCDDEEFF",
+        "ip": "192.0.2.1", "port": 7447, "uri": "stream", **fields,
+    })
+    assert reply == {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
+    assert not svc._cameras
+
+
+@pytest.mark.parametrize(("rpc", "url"), [
+    ("OnvifStreamControl", "rtsp://viewer:p%40ss@Camera.invalid/Live%20View?x=1&x=2"),
+    ("OnvifStreamControl", "rtsp://camera/live"),
+    ("OnvifStreamControl", "rtsp://camera.invalid./live"),
+    ("OnvifStreamControl", "rtsps://[2001:db8::1]:65535/live?token=abc%2Fdef"),
+    ("UiStreamControl", "rtsp://192.0.2.1:1/live"),
+])
+async def test_pairing_preserves_stream_url(aiport_pairing_service, rpc, url):
+    svc = aiport_pairing_service
+    pair = {"streaming": True, "deviceID": "AABBCCDDEEFF", "streamUrl": url}
+    if rpc == "UiStreamControl":
+        pair.update(ip="192.0.2.2", port=7447, uri="other")
+    assert await svc._dispatch_rpc(rpc, pair) == {"status": "started", "usedPoints": 3}
+    (entry,) = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert entry["streamUrl"] == url
+    assert svc._cameras[pair["deviceID"]].relay.rtsp_url == url
+
+
+def _assert_rtsp_input(args, url):
+    i = args.index("-i")
+    assert args.count("-i") == args.count("-protocol_whitelist") == args.count("-rtsp_transport") == 1
+    assert args[i + 1] == url
+    assert args.index("-protocol_whitelist") < i and args.index("-rtsp_transport") < i
+    assert args[args.index("-rtsp_transport") + 1] == "tcp"
+    protocols = args[args.index("-protocol_whitelist") + 1].split(",")
+    assert set(protocols) == {"rtsp", "rtsps", "rtp", "rtcp", "srtp", "tcp", "udp", "tls"}
+
+
+@pytest.mark.parametrize("substream", [False, True])
+async def test_relay_rtsp_input_options(tmp_path, monkeypatch, substream):
+    svc, cam = _analyzer_camera(tmp_path)
+    url = "rtsps://camera.invalid/sub" if substream else cam.stream_url
+    relay = svc._create_substream_relay(cam, url) if substream else svc._create_camera_relay(cam)
+    stream = AsyncMock()
+    monkeypatch.setattr(relay, "_stream_flv", stream)
+    await relay._stream_once()
+    _assert_rtsp_input(stream.await_args.args[0], url)
+
+
+def test_analyzer_rtsp_input_options():
+    url = "rtsp://camera.invalid/live"
+    args = aiport.build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg", stream_url=url, detect_fps=1, analyze_max_width=640,
+    )
+    _assert_rtsp_input(args, url)
+    assert args.index("-rtsp_transport") < args.index("-probesize") < args.index("-threads") < args.index("-i")
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_analyzer_flv_pipe_input_options(shared):
+    args = aiport.build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg", stream_url="pipe:0", detect_fps=1, analyze_max_width=640, stdin_flv=shared,
+    )
+    assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
+    assert args[args.index("-i") + 1] == "pipe:0"
+
+
+async def test_snapshot_rtsp_input_options(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    jpeg = _make_jpeg()
+    proc = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(jpeg, b"")))
+    launch = AsyncMock(return_value=proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    assert await svc._source_snapshot(cam) == jpeg
+    _assert_rtsp_input(launch.await_args.args, cam.stream_url)
+
+
+async def test_audio_rtsp_input_options(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.audio_vad_enabled = True
+    svc.audio_vad = SimpleNamespace(ready=True, prepare=AsyncMock())
+    cam.enabled_audio_types.add("alrmSpeak")
+
+    async def launch(*args, **kwargs):
+        cam.enabled_audio_types.clear()
+        return _fake_ffmpeg_proc()
+
+    record = AsyncMock(side_effect=launch)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    await asyncio.wait_for(svc._audio_vad_camera_loop(cam), timeout=3)
+    _assert_rtsp_input(record.await_args.args, cam.stream_url)
 
 
 @pytest.mark.parametrize(
@@ -6709,6 +7000,31 @@ async def test_flv_sink_close_backoff_and_diagnostics(monkeypatch, caplog, close
         now = sink.next_connect_mono
 
 
+@pytest.mark.parametrize("remove", [False, True])
+@pytest.mark.parametrize("abort_error", [False, True])
+async def test_dropped_or_removed_sink_releases_buffered_writes(remove, abort_error):
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM", rtsp_url="rtsp://192.0.2.10/stream",
+        destination="tcp://192.0.2.20:7550", include_audio=False,
+    )
+    sink = relay._sinks["video1"]
+    writer = Mock(spec=asyncio.StreamWriter)
+    writer.is_closing.return_value = False
+    writer.transport = Mock()
+    if abort_error:
+        writer.transport.abort.side_effect = ConnectionResetError
+    writer.transport.get_write_buffer_size.return_value = aiport_flv.MAX_SINK_WRITE_BUFFER + 1
+    sink.writer = writer
+    if remove:
+        relay.remove_channel("video1")
+    else:
+        assert not relay._write_to_sink(sink, b"video")
+    writer.transport.abort.assert_called_once()
+    if abort_error:
+        writer.close.assert_called()
+    assert sink.writer is None
+
+
 async def test_stalled_protect_sink_does_not_delay_local_subscribers(monkeypatch):
     """A Protect sink with a backed-up write buffer never blocks local FLV fan-out."""
     avc_seq = b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xff\xe1\x00\x02\x67\x42\x01\x00\x01\x68"
@@ -6839,6 +7155,7 @@ async def test_camera_clock_probe_aligns_with_flv_when_video_starts_after_audio(
     offset = 0
     while offset + 8 <= len(mp4_out):
         size, kind = struct.unpack(">I4s", mp4_out[offset:offset + 8])
+        assert kind != b"mfra", "The live probe must not build a per-frame trailer index"
         if kind == b"prft" and size == 32 and offset + 32 <= len(mp4_out):
             _, _, _, pts = struct.unpack(">IIQQ", mp4_out[offset + 8:offset + 32])
             prft_pts.append(pts * 1000 // 90_000)
@@ -8686,6 +9003,37 @@ class _ClosingAiPortWS:
 
     async def close(self) -> None:
         self.closed = True
+
+
+async def test_time_sync_expires_missed_replies(tmp_path, monkeypatch):
+    ws = _ClosingAiPortWS(1000)
+    svc = _make_reconnect_aiport_service(tmp_path, lambda: ws)
+    svc._ws = ws
+
+    async def tick(_delay):
+        if svc._msg_id > 3:
+            ws.closed = True
+
+    async def send(data):
+        # The previous request must expire before the next socket write can block.
+        assert not svc._pending_time_sync
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ws, "send_str", send)
+        patch.setattr(asyncio, "sleep", tick)
+        await svc._time_sync_loop()
+    assert list(svc._pending_time_sync) == [3]
+    reply = {"functionName": "ubnt_avclient_timeSync", "payload": {"t1": 1, "t2": 2}}
+    await svc._handle_msg(dict(reply, inResponseTo=2), 0, 0)
+    assert svc._clock_offset_ms == 0
+    await svc._handle_msg(dict(reply, inResponseTo=3), 0, 0)
+    assert svc._clock_offset_ms < 0
+    assert not svc._pending_time_sync
+
+    svc._pending_time_sync[4] = 1
+    ws.closed = False
+    await svc._connect_once()
+    assert not svc._pending_time_sync
 
 
 @pytest.mark.parametrize(

@@ -355,19 +355,25 @@ class SemanticTagIndex:
 
     async def _embed_index_texts(
         self, texts: list[str], batch_size: int, embed_batch: _IndexBatchEncoder | None
-    ) -> list[list[float]]:
-        if embed_batch is None:
-            return await self.embedder.embed_texts_batch(texts, batch_size=batch_size)  # type: ignore[attr-defined]
-        # Yield the search inference slot between batches so waiting requests can use it.
-        vectors = []
+    ) -> np.ndarray:
+        # Release each batch of Python floats before requesting the next inference slot.
+        vectors = np.empty((len(texts), self.embedder.dimensions), dtype=np.float32)
         for offset in range(0, len(texts), batch_size):
-            vectors.extend(await embed_batch(texts[offset : offset + batch_size], batch_size))
+            chunk = texts[offset : offset + batch_size]
+            if embed_batch is None:
+                rows = await self.embedder.embed_texts_batch(chunk, batch_size=batch_size)  # type: ignore[attr-defined]
+            else:
+                rows = await embed_batch(chunk, batch_size)
+            batch = np.asarray(rows, dtype=np.float32)
+            if batch.shape != (len(chunk), self.embedder.dimensions):
+                raise ValueError("Unexpected semantic embedding batch shape")
+            vectors[offset : offset + len(chunk)] = batch
+            del rows
         return vectors
 
     async def _build_prototypes(self, embed_batch: _IndexBatchEncoder | None) -> None:
         all_prompts = [p for prompts in _OBJECT_PROTOTYPES.values() for p in prompts]
-        vecs = await self._embed_index_texts(all_prompts, 64, embed_batch)
-        arr = np.asarray(vecs, dtype=np.float32)
+        arr = await self._embed_index_texts(all_prompts, 64, embed_batch)
         proto_mean = arr.mean(axis=0)
         centered = arr - proto_mean
         norms = np.linalg.norm(centered, axis=1, keepdims=True)
@@ -417,8 +423,7 @@ class SemanticTagIndex:
                     "Building CLIP semantic index for %d Protect RAM tags (one-time cache)...",
                     len(sorted_tags),
                 )
-                vecs = await self._embed_index_texts(sorted_tags, 128, embed_batch)
-                raw_mat = np.asarray(vecs, dtype=np.float32)
+                raw_mat = await self._embed_index_texts(sorted_tags, 128, embed_batch)
                 cache_path = self._cache_path(sorted_tags)
                 if cache_path is not None:
                     await asyncio.to_thread(self._save_cache_sync, cache_path, sorted_tags, raw_mat)

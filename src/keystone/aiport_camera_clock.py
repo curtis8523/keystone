@@ -73,7 +73,8 @@ class CameraClock:
         return [
             "-map", "0:v:0", "-c:v", "copy",
             "-avoid_negative_ts", "make_non_negative",
-            "-movflags", "+empty_moov+frag_every_frame",
+            # Without skip_trailer, FFmpeg retains one index entry per frame until exit.
+            "-movflags", "+empty_moov+frag_every_frame+skip_trailer",
             "-video_track_timescale", str(VIDEO_TIMESCALE), "-write_prft", "wallclock",
             "-flush_packets", "1", "-f", "mp4", f"pipe:{probe_fd}",
         ]

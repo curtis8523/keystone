@@ -27,6 +27,9 @@ configuration:
       models (OpenVINO) and an Intel or AMD GPU for AI Port video (VA-API), falling back to CPU
       when unavailable. CPU runs all models on the CPU while keeping VA-API video decode. Disabled
       turns off GPU acceleration for both models and video.
+  log_level:
+    name: Log level
+    description: Choose how much detail Keystone logs. Leave unset to use the level in /data/config.yaml (INFO by default).
   vision_provider:
     name: Vision provider
     description: Choose a provider for optional event descriptions. openvino runs a built-in model on this machine (amd64; Intel GPU or CPU) with no separate server.

@@ -132,6 +132,10 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     # Off by default, as in standalone installs: the first backfill can take hours.
     env["KEYSTONE_EMBEDDINGS_RETROACTIVE"] = str(options.get("backfill_older_events", False)).lower()
     env |= INGRESS_ENV | profile_env | accel_env
+    if log_level := option("log_level"):
+        if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
+            raise ValueError("Set log_level to DEBUG, INFO, WARNING, or ERROR.")
+        env["KEYSTONE_LOG_LEVEL"] = log_level
     embeddings_model = option("embeddings_model") or "openai-vit-l-14"
     env["KEYSTONE_EMBEDDINGS_MODEL"] = embeddings_model
     if embeddings_model == "laion-vit-l-14":

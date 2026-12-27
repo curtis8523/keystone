@@ -397,23 +397,12 @@ class YoloxDetector:
         resized = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
         # Official YOLOX preprocessing: BGR, 0..255 float32, padded with 114
-        canvas = np.full((self.input_size, self.input_size, 3), 114.0, dtype=np.float32)
-        arr_rgb = np.asarray(resized, dtype=np.float32)
-        canvas[:new_h, :new_w, :] = arr_rgb[:, :, ::-1]  # RGB -> BGR
-        blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None, ...])
+        blob = np.empty((1, 3, self.input_size, self.input_size), dtype=np.float32)
+        blob[0, :, new_h:, :] = 114
+        blob[0, :, :new_h, new_w:] = 114
+        blob[0, :, :new_h, :new_w] = np.asarray(resized).transpose(2, 0, 1)[::-1]
 
         raw = self._session.run(None, {self._input_name: blob})[0]
-        preds = raw.copy()
-        preds[..., :2] = (preds[..., :2] + self._grids) * self._strides
-        preds[..., 2:4] = np.exp(np.clip(preds[..., 2:4], -10.0, 10.0)) * self._strides
-        pred = preds[0]  # (N, 85)
-
-        obj_conf = pred[:, 4:5]
-        cls_probs = pred[:, 5:]
-        scores_mat = obj_conf * cls_probs
-        cls_ids = scores_mat.argmax(axis=1)
-        scores = scores_mat[np.arange(scores_mat.shape[0]), cls_ids]
-
         threshold = self.confidence_threshold if confidence_threshold is None else confidence_threshold
         if isinstance(threshold, Mapping):
             if not threshold:
@@ -422,13 +411,27 @@ class YoloxDetector:
                 floor = min(threshold.values())
             else:
                 floor = min(self.confidence_threshold, *threshold.values())
-            mask = scores >= floor
         else:
-            mask = scores >= threshold
+            floor = threshold
+
+        # YOLOX emits sigmoid probabilities. No class score can exceed objectness.
+        anchors = np.flatnonzero(raw[0, :, 4] >= floor)
+        if not anchors.size:
+            return []
+        pred = raw[0, anchors]
+        scores_mat = pred[:, 4:5] * pred[:, 5:]
+        cls_ids = scores_mat.argmax(axis=1)
+        scores = scores_mat[np.arange(len(pred)), cls_ids]
+        mask = scores >= floor
         if not np.any(mask):
             return []
 
-        pred_f = pred[mask]
+        # Preserve the original anchor indices for grid and stride lookup.
+        anchors = anchors[mask]
+        pred_f = pred[mask, :4]
+        strides = self._strides[0, anchors]
+        pred_f[:, :2] = (pred_f[:, :2] + self._grids[0, anchors]) * strides
+        pred_f[:, 2:4] = np.exp(np.clip(pred_f[:, 2:4], -10.0, 10.0)) * strides
         cls_f = cls_ids[mask]
         scores_f = scores[mask]
 
@@ -525,10 +528,12 @@ class MotionGate:
         *,
         pixel_delta: float = 22.0,
         active_fraction: float = 0.012,
+        jpeg_draft: bool = False,
     ) -> None:
         self.threshold = threshold
         self.pixel_delta = pixel_delta
         self.active_fraction = active_fraction
+        self.jpeg_draft = jpeg_draft
         self._prev: np.ndarray | None = None
         self._bg: np.ndarray | None = None
         self._bg_frames: int = 0
@@ -541,7 +546,10 @@ class MotionGate:
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
-            thumb = img.resize((MOTION_GRID_SHAPE[1], MOTION_GRID_SHAPE[0]), Image.Resampling.BILINEAR)
+            size = MOTION_GRID_SHAPE[::-1]
+            if self.jpeg_draft:
+                img.draft("RGB", size)
+            thumb = img.resize(size, Image.Resampling.BILINEAR)
             gray = np.asarray(thumb.convert("L"), dtype=np.float32)
         # Sample the perimeter so a close, colorful object in the middle of the frame
         # cannot by itself look like the camera switched out of monochrome IR.

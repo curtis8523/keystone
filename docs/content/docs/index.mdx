@@ -48,7 +48,7 @@ These defaults describe the sample `config.yaml`. The guided installers prompt f
   Turn vague *"Vehicle detected"* alerts into sentences like *"White sedan driving past on the driveway"* or *"UPS driver carrying a cardboard box to the front porch."* Keystone checks multiple moments in each clip so passing cars aren't called parked, shares recent context across cameras, and supports one-click summaries on any event.
 
 - **[Smart detections on third-party cameras (virtual AI Port)](/docs/features/third-party-cameras/)**: *off by default*.
-  Pair up to **10 HD** ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) to get native person, vehicle, animal, package, and audio detections, plus custom zones, line crossing, and loitering, all inside Protect.
+  Pair ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) to get native person, vehicle, animal, package, and audio detections, plus custom zones, line crossing, and loitering, all inside Protect.
 
 - **[Face recognition and Enhance Face](/docs/features/face-recognition/)**: *off by default*.
   Recognize people on G4, G5, and paired third-party cameras directly in Protect's **Faces**, optionally use household names in captions (*"Alex walks up to the front door"*), and sharpen blurry face crops with **Enhance Face**. Unknown people stay unnamed.
@@ -83,7 +83,7 @@ Ubiquiti sells two AI add-ons for Protect, and they do different jobs. Keystone 
 | Which cameras | Every camera in Protect | The cameras you pair with it |
 | Ubiquiti's US price | $799 (plugs into your network with PoE++) | $199 each |
 | Ubiquiti's capacity | Up to 1,800 smart detection events an hour | Up to three HD cameras |
-| Keystone | Free, on a computer you already have | Free, up to 10 cameras at 1080p per virtual AI Port (about 3 at 2K, or 2 at 4K) |
+| Keystone | Free, on a computer you already have | Free, with [pairing limits set by Protect](/docs/cameras/#how-many-cameras) |
 
 - **Your cameras are all UniFi G4 or newer, and you want search and descriptions:** you need an AI Key. These cameras detect people and vehicles themselves, so they don't need an AI Port.
 - **You have third-party ONVIF cameras, such as Reolink or Amcrest, or older UniFi cameras:** you need an AI Port, so Protect can detect people and vehicles on them and alert you. Add an AI Key to search them and describe their events. With Ubiquiti's hardware, that is one AI Port for every three HD cameras: search and descriptions on six HD third-party cameras take an AI Key and two AI Ports, $1,197 at US prices.

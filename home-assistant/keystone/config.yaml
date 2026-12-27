@@ -33,6 +33,7 @@ schema:
   memory_profile: list(full|balanced|lite)
   embeddings_model: list(openai-vit-l-14|laion-vit-l-14)
   acceleration: list(auto|cpu|disabled)?
+  log_level: list(DEBUG|INFO|WARNING|ERROR)?
   vision_provider: list(ollama|openai-compatible|openai|anthropic|openvino|disabled)
   vision_base_url: url?
   vision_model: str?

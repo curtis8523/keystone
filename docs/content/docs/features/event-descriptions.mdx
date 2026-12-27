@@ -144,6 +144,8 @@ vision:
 
 For `openai` and `openai-compatible`, a bare host uses `/v1/chat/completions`. Keystone appends `/chat/completions` to an explicitly configured API path and also accepts the full endpoint URL, so include the full API path for gateways with a prefix. For older proxy configs such as `/proxy`, a 404 triggers a retry at `/proxy/v1/chat/completions`. Set the full API path (such as `/proxy/v1`) to reach that route directly.
 
+Keystone doesn't follow redirects for vision requests. Set `vision.base_url` to the API base URL that serves requests directly. Use HTTPS for hosted APIs. Local gateways can still use HTTP.
+
 ## Built-in OpenVINO model [#openvino]
 
 Set `provider: openvino` to run a Qwen3-VL caption model inside Keystone on the same Intel GPU (or CPU) it already uses for detections. There is no server to run and no `base_url`.

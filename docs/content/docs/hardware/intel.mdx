@@ -150,7 +150,17 @@ The encoder uses `ffmpeg_device` (default `/dev/dri/renderD128`). In Docker, pas
 
 ### Rate control [#rate-control]
 
-`ffmpeg_transcode_rc_mode: bitrate` (the default) starts with an 8 Mbps target and 12 Mbps maximum. If FFmpeg reports that the VA-API driver's supported modes are incompatible with those settings and lists constant quantization parameter (CQP) among them, the relay automatically retries with CQP using `ffmpeg_transcode_qp` (default 26).
+`ffmpeg_transcode_rc_mode: bitrate` (the default) starts with an 8 Mbps target and 12 Mbps maximum. You can change these rates for all AI Port relays that transcode with VA-API. The settings have no effect on native H.264 passthrough or CQP encoding.
+
+Use positive whole numbers in kbps and set the maximum at least as high as the target. This example targets 2.25 Mbps with a 3.375 Mbps maximum.
+
+```yaml
+aiport:
+  transcode_bitrate_kbps: 2250
+  transcode_maxrate_kbps: 3375
+```
+
+If FFmpeg reports that the VA-API driver's supported modes are incompatible with those settings and lists constant quantization parameter (CQP) among them, the relay automatically retries with CQP using `ffmpeg_transcode_qp` (default 26).
 
 Set `ffmpeg_transcode_rc_mode: cqp` to use CQP from the first attempt. Valid QP values range from 1 to 51. Lower values generally preserve more detail and produce larger recordings. With CQP, bandwidth and storage use vary with scene complexity.
 

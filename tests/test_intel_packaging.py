@@ -140,6 +140,31 @@ def test_cuda_legacy_requirements_pin_the_verified_pre_turing_stack():
     assert "nvidia-cudnn-cu12==9.29.0.40" in reqs
 
 
+def test_legacy_cuda_workflow_builds_both_images_without_publishing():
+    path = ROOT / ".github/workflows/cuda-legacy.yml"
+    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"schedule", "workflow_dispatch"}
+    assert workflow["on"]["schedule"] == [{"cron": "23 6 * * 1"}]
+    assert workflow["permissions"] == {"contents": "read"}
+
+    job = workflow["jobs"]["cuda"]
+    assert job["strategy"]["fail-fast"] == "false"
+    images = job["strategy"]["matrix"]["image"]
+    assert {image["name"]: image["dockerfile"] for image in images} == {
+        "keystone": "Dockerfile",
+        "keystone-aio": "docker/Dockerfile.aio",
+    }
+    build = next(
+        step["with"] for step in job["steps"] if step.get("uses") == "docker/build-push-action@v6"
+    )
+    assert build["file"] == "${{ matrix.image.dockerfile }}"
+    assert build["target"] == "cuda"
+    assert build["platforms"] == "linux/amd64"
+    assert build["build-args"] == "KEYSTONE_CUDA_REQUIREMENTS=cuda-legacy-requirements.txt"
+    assert build["push"] == "false"
+    assert not {"tags", "outputs", "cache-to"} & build.keys()
+
+
 def test_cuda_compose_override_pulls_prebuilt_image():
     compose = yaml.safe_load((ROOT / "docker-compose.cuda.yml").read_text())
     keystone = compose["services"]["keystone"]

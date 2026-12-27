@@ -28,6 +28,7 @@ The UniFi Protect console Keystone connects to.
 | `control_port` | `7442` | `KEYSTONE_CONTROLLER_CONTROL_PORT` | UCP4 control WebSocket (`ds`) and AI Port avclient WSS |
 | `search_port` | `7443` | `KEYSTONE_CONTROLLER_SEARCH_PORT` | Find Anything NL Search WebSocket |
 | `media_port` | `7444` | `KEYSTONE_CONTROLLER_MEDIA_PORT` | Media export downloads and RAM callbacks |
+| `media_max_bytes` | `268435456` (256 MiB) | `KEYSTONE_CONTROLLER_MEDIA_MAX_BYTES` | Positive integer in bytes per worker media download. The worker rejects a declared `Content-Length` or decoded body larger than this limit. For larger exports, raise it to a value such as `536870912` (512 MiB). Find Anything search images keep their separate 6 MiB limit. |
 | `control_profile` | `device-service` | `KEYSTONE_CONTROLLER_PROFILE` | `device-service` for Protect 7.3+, `ucp4` for the strict subprotocol |
 | `auto_pin_tls` | `true` | `KEYSTONE_CONTROLLER_AUTO_PIN_TLS` | Pins Protect's TLS SHA-256 certificates on first connect when no fingerprint is pinned yet. With `false`, run [`keystone trust --pin`](/docs/reference/cli/#trust) before starting. |
 | `control_fingerprint` | empty | `KEYSTONE_CONTROLLER_FINGERPRINT` | Expected SHA-256 of the control/media certificate (`7442`/`7444`) |

@@ -1,0 +1,36 @@
+name: Legacy CUDA
+
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cuda:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: keystone
+            dockerfile: Dockerfile
+          - name: keystone-aio
+            dockerfile: docker/Dockerfile.aio
+    env:
+      IMAGE: ghcr.io/seearms/${{ matrix.image.name }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.image.dockerfile }}
+          target: cuda
+          platforms: linux/amd64
+          build-args: KEYSTONE_CUDA_REQUIREMENTS=cuda-legacy-requirements.txt
+          push: false
+          cache-from: type=gha,scope=${{ env.IMAGE }}-amd64

@@ -90,7 +90,14 @@ Protect pairs a camera with an AI Port only if its main stream is at most 3840 p
 
 ## How many cameras [#how-many-cameras]
 
-One Keystone AI Port pairs up to **10 HD (1080p)** cameras, against three on Ubiquiti's AI Port. Keystone uses Protect's higher-capacity `UP AI PORT X` profile (`0xa5f5`, 3.0 capacity points against 1.0 on a standard `UP-AI-Port`), and Protect limits pairing by stream resolution. For one Keystone AI Port, plan for up to 10 cameras at 1080p, about 3 at 2K, or about 2 at 4K.
+The pairing limit depends on your Protect version, camera type, stream resolution and frame rate. For example, Protect 7.4.114 and 7.4.119 calculate a limit of **9 ONVIF cameras** on one Keystone AI Port when each camera streams at 1920 × 1080 and 15 fps.
+
+Protect gives Keystone's `UP AI PORT X` a budget of 3.0 points. Keystone reports `usedPoints` in tenths of a point, so Protect reads `usedPoints=27` for nine active cameras as 2.7 points. Before requesting a stream, Protect adds its estimate for the next camera to that total. In this example, it estimates 0.5 points.
+
+- With eight cameras, the ninth fits. 2.4 + 0.5 = 2.9 points.
+- With nine cameras, Protect stops the pairing before requesting the tenth stream. 2.7 + 0.5 = 3.2 points, over the 3.0 limit.
+
+Protect 7.3.74 estimated 0.3 points for the same stream, so a tenth camera would fit at exactly 3.0 points.
 
 For more cameras, run extra AI-Port-only copies of Keystone, each on its own LAN IP. Each uses about 0.5 GB of RAM, and your main Keystone AI Key still handles Find Anything search and event descriptions for every camera on the console. [Multiple AI Ports](/docs/features/third-party-cameras/#multiple-ai-ports) explains how.
 
