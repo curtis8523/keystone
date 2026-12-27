@@ -260,8 +260,8 @@ def render_metrics(status: Mapping[str, Any]) -> str:
     out.family(
         "keystone_vision_backend_up",
         "gauge",
-        "0 while a vision backend is marked down, with vision.fallback configured.",
-        [(labels, not backend.get("down")) for labels, backend in failover],
+        "0 while a vision backend is down or its built-in model isn't loaded, with vision.fallback configured.",
+        [(labels, backend.get("ready")) for labels, backend in failover],
     )
     out.counter("keystone_stt_segments_total", "Speech segments transcribed.", worker.get("sttSegments"))
     out.counter("keystone_stt_empty_total", "Speech jobs that found no speech.", worker.get("sttEmpty"))

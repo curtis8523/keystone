@@ -83,6 +83,8 @@ export interface VisionStatus {
 export interface VisionBackendStatus {
   provider?: string
   model?: string
+  /** Able to answer now: not down, and a built-in model is loaded. */
+  ready?: boolean
   down?: boolean
   lastError?: string | null
   lastErrorAt?: number | null

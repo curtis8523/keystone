@@ -203,7 +203,7 @@ vision:
 - **Time limit:** `vision.timeout_seconds` covers both attempts. The main server gets that time, or what is left of Protect's window if that is shorter, minus the time the fallback usually needs. The fallback always keeps at least 15 seconds, or half the time if that is less. Neither attempt runs longer than its own `timeout_seconds` or past Protect's window. An event caption that misses the window is tried again for local history, unless [`vision.process_past_deadline`](/docs/reference/configuration/vision-and-search/) is off. If the fallback is slow, such as a model on the CPU, raise `vision.timeout_seconds`.
 - **If both are down:** each caption still tries both.
 
-A built-in model that fails to load is loaded again on the same schedule. It loads at startup and stays in memory, so check [Speed](#openvino-speed) for its size.
+The built-in model writes one caption at a time, even if `vision.max_concurrency` is higher for the main server. Time spent waiting for it doesn't count toward `timeout_seconds`. A built-in model that fails to load is loaded again on the same schedule. It loads at startup and stays in memory, so check [Speed](#openvino-speed) for its size.
 
 The dashboard's **Vision captions** card shows **On fallback** with the main server's error, such as its HTTP status. The server's own error text is left out, since it can quote the request. Each event's details show the model that wrote its caption. `keystone doctor` reports the same state, and `/metrics` has `keystone_vision_answers_total` and `keystone_vision_backend_up`. See [every `fallback` key](/docs/reference/configuration/vision-and-search/#vision-fallback).
 

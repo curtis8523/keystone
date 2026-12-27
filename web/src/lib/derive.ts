@@ -895,7 +895,7 @@ export function deriveServices(
     ? [
         {
           label: "Fallback",
-          value: `${str(fallback.model)} · ${fallback.down ? "down" : primaryDown ? "answering" : "standby"}`,
+          value: `${str(fallback.model)} · ${fallback.down ? "down" : !fallback.ready ? "not loaded" : primaryDown ? "answering" : "standby"}`,
           title: errorText(fallback.lastError) || undefined,
         },
         { label: "Answered", value: `${fmtInt(primary?.captions)} primary · ${fmtInt(fallback.captions)} fallback` },

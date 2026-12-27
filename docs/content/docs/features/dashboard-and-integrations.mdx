@@ -190,7 +190,7 @@ In the Home Assistant app, the dashboard and `/metrics` are only reachable throu
 | `keystone_caption_last_success_timestamp_seconds` | gauge | | Unix time of the last successful caption |
 | `keystone_caption_last_error_timestamp_seconds` | gauge | | Unix time of the last failed caption |
 | `keystone_vision_answers_total` | counter | `backend` (`primary`, `fallback`) | Vision requests answered, with [`vision.fallback`](/docs/features/event-descriptions/#fallback) configured |
-| `keystone_vision_backend_up` | gauge | `backend` | `0` while a vision backend is marked down, with `vision.fallback` configured |
+| `keystone_vision_backend_up` | gauge | `backend` | `0` while a vision backend is down or its built-in model isn't loaded, with `vision.fallback` configured |
 | `keystone_stt_segments_total` | counter | | Speech segments transcribed |
 | `keystone_stt_empty_total` | counter | | Speech jobs that found no speech |
 | `keystone_lpr_total` | counter | `stage` (`events`, `plates`, `uploads`) | AI Key license plate work |

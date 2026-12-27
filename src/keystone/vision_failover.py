@@ -8,7 +8,9 @@ background, with a delay that doubles up to 15 minutes and never gives up.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import math
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -72,6 +74,8 @@ class _Backend:
         self.role = role
         self.client = client
         self.down = False
+        # The built-in model answers one caption at a time.
+        self.turn = asyncio.Semaphore(1) if client.local is not None else contextlib.nullcontext()
         # Down, but one request may try it: the background checks can't tell whether it works.
         self.trial = False
         self.last_error: str | None = None
@@ -83,6 +87,11 @@ class _Backend:
         self._failures = 0
         self._seconds: deque[float] = deque(maxlen=8)
         self._recovery: asyncio.Task[None] | None = None
+
+    @property
+    def ready(self) -> bool:
+        """Able to answer now: not marked down, and a built-in model is loaded."""
+        return not self.down and self.client.ready
 
     @property
     def label(self) -> str:
@@ -196,6 +205,7 @@ class _Backend:
         return {
             "provider": config.provider,
             "model": self.model,
+            "ready": self.ready,
             "down": self.down,
             "lastError": self.last_error,
             "lastErrorAt": self.last_error_at,
@@ -234,11 +244,11 @@ class FailoverVisionClient:
 
     @property
     def ready(self) -> bool:
-        return not all(backend.down for backend in self._backends)
+        return any(backend.ready for backend in self._backends)
 
     @property
     def last_error(self) -> str | None:
-        """The primary's error while neither backend is up. ``status()`` has each one's own."""
+        """The primary's error while neither backend is ready. ``status()`` has each one's own."""
         return None if self.ready else self.primary.last_error
 
     @property
@@ -305,28 +315,33 @@ class FailoverVisionClient:
         deadline: float | None = None,
         late: bool = False,
     ) -> tuple[_Backend, T]:
-        # ``end`` is when the caption has to be ready, ``full_end`` when it would without a window.
         started = time.monotonic()
-        end = full_end = started + self.config.timeout_seconds
-        if deadline is not None:
-            end = min(end, deadline - _CALLBACK_HEADROOM_S)
-            if end - started <= (_MIN_WINDOW_S if late else 0):
-                raise WindowClosedError("no time left before Protect stops waiting")
+        full_end = started + self.config.timeout_seconds
+        window_end = math.inf if deadline is None else deadline - _CALLBACK_HEADROOM_S
+        if window_end - started <= (_MIN_WINDOW_S if late else 0):
+            raise WindowClosedError("no time left before Protect stops waiting")
         errors: list[str] = []
         cut_short = False
         # A backend that is down only gets a try when the other one failed too, or for its trial.
         for backend in sorted(backends, key=lambda backend: backend.down and not backend.trial):
             started = time.monotonic()
-            if errors and end - started < (_MIN_ATTEMPT_S if backend.down else 0):
-                cut_short |= end < full_end
+            if errors and min(full_end, window_end) - started < (_MIN_ATTEMPT_S if backend.down else 0):
+                cut_short |= window_end < full_end
                 break
             reserve = backend is self.primary and not errors and len(backends) > 1
-            limit = self._limit(backend, end - started, reserve)
-            full_limit = self._limit(backend, full_end - started, reserve)
+            limit, full_limit = 0.0, math.inf  # until its turn, when only the window can end the wait
             trial = backend.claim_trial()
             try:
-                async with asyncio.timeout(limit):
-                    result = await ask(backend.client)
+                # Waiting for other captions only counts against Protect's window.
+                async with asyncio.timeout(window_end - started) as window, backend.turn:
+                    waited = time.monotonic() - started
+                    started += waited
+                    full_end += waited
+                    limit = self._limit(backend, min(full_end, window_end) - started, reserve)
+                    full_limit = self._limit(backend, full_end - started, reserve)
+                    window.reschedule(None)
+                    async with asyncio.timeout(limit):
+                        result = await ask(backend.client)
             except (CameraNotAllowedError, asyncio.CancelledError):
                 if trial:
                     backend.return_trial()

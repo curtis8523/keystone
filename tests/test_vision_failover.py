@@ -506,6 +506,56 @@ async def test_built_in_fallback_that_fails_to_load_is_loaded_again_later(backen
         await client.close()
 
 
+async def test_not_ready_while_the_only_backend_up_is_loading(backends, tmp_path, monkeypatch):
+    _no_retry(monkeypatch)
+    client = _local_fallback(backends[0], tmp_path)
+    try:
+        monkeypatch.setattr(client.local, "state", "loading")
+        assert client.ready  # the primary answers
+        client.primary.failed("HTTP 500", outage=True)
+        assert not client.ready and client.last_error == "HTTP 500"
+        state = client.status()["fallback"]
+        assert not state["ready"] and not state["down"]
+        monkeypatch.setattr(client.local, "state", "ready")
+        assert client.ready and client.status()["fallback"]["ready"]
+    finally:
+        await client.close()
+
+
+async def test_captions_wait_their_turn_for_the_built_in_model(backends, tmp_path, monkeypatch):
+    _no_retry(monkeypatch)
+    client = _local_fallback(backends[0], tmp_path)
+    client.config.timeout_seconds = client.fallback.client.config.timeout_seconds = 0.5
+    active = most = 0
+
+    async def generate(*_args: Any, **_options: Any) -> str:
+        nonlocal active, most
+        active += 1
+        most = max(most, active)
+        await asyncio.sleep(0.3)
+        active -= 1
+        return "A dog crosses the driveway."
+
+    monkeypatch.setattr(client.local, "state", "ready")
+    monkeypatch.setattr(client.local, "generate", generate)
+    client.primary.failed("HTTP 500", outage=True)
+    try:
+        # The last one waits longer than timeout_seconds, which only starts with its turn.
+        results = await asyncio.gather(*(client.describe([JPEG]) for _ in range(4)))
+        assert {r.answered_by["role"] for r in results} == {"fallback"} and most == 1
+
+        # Protect's window still counts, but a queue that outlasts it is no outage.
+        monkeypatch.setattr(vision_failover, "_CALLBACK_HEADROOM_S", 0.0)
+        first = asyncio.create_task(client.describe([JPEG]))
+        await _until(lambda: active == 1)
+        with pytest.raises(WindowClosedError, match="no answer within"):
+            await client.describe([JPEG], deadline=time.monotonic() + 0.1)
+        assert active == 1 and not client.fallback.down
+        await first
+    finally:
+        await client.close()
+
+
 async def test_built_in_model_is_held_to_its_own_timeout(backends, tmp_path, monkeypatch):
     _no_retry(monkeypatch)
     client = _local_fallback(backends[0], tmp_path)
