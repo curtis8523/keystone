@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from io import BytesIO
@@ -17,13 +18,14 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer, unused_port
 from PIL import Image
 
-from keystone import doctor, vision_failover
+from keystone import doctor, vision_failover, vlm_openvino
 from keystone.app import KeystoneRuntime
 from keystone.config import Config, VisionConfig, VisionFallbackConfig, load_config
 from keystone.metrics import render_metrics
 from keystone.vision_failover import FailoverVisionClient, WindowClosedError, create_vision_client
 from keystone.vlm import CameraNotAllowedError, VisionClient
-from keystone.vlm_openvino import OpenVinoCaptioner
+from keystone.vlm_openvino import OpenVinoCaptioner, _Cancelled
+from keystone.worker import _VlmGate
 
 _buffer = BytesIO()
 Image.new("RGB", (64, 36), (80, 90, 100)).save(_buffer, format="JPEG")
@@ -175,6 +177,8 @@ async def test_primary_timeout_leaves_time_for_the_fallback(client, backends, mo
 UNUSABLE_ANSWERS = [
     "", "<think>A person", '{"description": "Person at the', '```json\n{"description": "Person',
     'Here is the JSON: {"description": "Person', "{}", '{"description": "", "tags": ["lowercase"]}', "[]", "null",
+    '{"tags": "person"}', '{"tags": {"person": 1}}', '{"tags": 5}', '{"tags": [true, " "]}',
+    '{"description": true}', '{"description": ["A person"]}', '{"description": {"text": "A person"}}',
 ]
 
 
@@ -209,6 +213,12 @@ async def test_plain_text_answers_stay_usable(client, backends, answer, role):
     backends[1].answer = answer
     result = await client.describe([JPEG])
     assert (result.description, result.answered_by["role"]) == (answer, role)
+
+
+async def test_tags_replace_a_description_that_is_not_text(client, backends):
+    backends[0].answer = '{"description": true, "tags": ["person", 5]}'
+    result = await client.describe([JPEG])
+    assert (result.description, result.tags, result.answered_by["role"]) == ("person", ["person"], "primary")
 
 
 async def test_server_error_text_stays_out_of_status_logs_and_errors(client, backends, monkeypatch, caplog):
@@ -281,10 +291,43 @@ async def test_primary_gets_the_time_the_fallback_does_not_need(backends):
         assert client._limit(client.primary, 75, True) == 60
         client.fallback.succeeded(24.0)
         assert client._limit(client.primary, 75, True) == 45
+        # A fallback that is down gets nothing, unless the primary is down too.
+        client.fallback.failed("HTTP 500", outage=True)
+        assert client._limit(client.primary, 75, True) == 75
+        client.primary.failed("HTTP 500", outage=True)
+        assert client._limit(client.primary, 75, True) == 60
         client.fallback.client.config.timeout_seconds = 20
         assert client._limit(client.fallback, 75, False) == 20
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("marked_down", [True, False])
+async def test_slow_primary_gets_all_the_time_when_the_fallback_cannot_load(
+    backends, tmp_path, monkeypatch, marked_down
+):
+    _no_retry(monkeypatch)
+    monkeypatch.setattr(OpenVinoCaptioner, "_load_sync", lambda self: setattr(self, "state", "failed"))
+    client = _local_fallback(backends[0], tmp_path)
+    client.config.timeout_seconds = 1.5
+    backends[0].delay = 0.9  # more than half
+    try:
+        if marked_down:
+            await client.prepare()
+        assert client.fallback.down == marked_down
+        for _ in range(2):
+            assert (await client.describe([JPEG])).answered_by["role"] == "primary"
+        assert not client.primary.down
+    finally:
+        await client.close()
+
+
+async def test_fallback_that_is_down_still_gets_a_try_when_the_primary_fails_early(client, backends, monkeypatch):
+    _no_retry(monkeypatch)
+    client.fallback.failed("HTTP 500", outage=True)
+    backends[0].status = 500
+    assert (await client.describe([JPEG])).answered_by["role"] == "fallback"
+    assert client.primary.down and not client.fallback.down
 
 
 async def test_short_protect_window_does_not_mark_the_primary_down(backends, monkeypatch):
@@ -314,12 +357,24 @@ async def test_fallback_alone_stays_within_the_protect_window(client, backends, 
 
 async def test_caption_that_misses_the_window_is_tried_again_for_local_history(client, backends, monkeypatch):
     _no_retry(monkeypatch)
-    monkeypatch.setattr(vision_failover, "_MIN_WINDOW_S", 0.0)
     monkeypatch.setattr(vision_failover, "_CALLBACK_HEADROOM_S", 0.0)
     client.primary.failed("HTTP 500", outage=True)
     backends[1].delay = 0.6
     result = await client.describe([JPEG], deadline=time.monotonic() + 0.3, late=True)
     assert result.answered_by["role"] == "fallback" and backends[1].captions == 2
+
+
+@pytest.mark.parametrize("late", [True, False])
+async def test_short_window_is_used_before_a_late_try(backends, late):
+    backends[0].delay = 30
+    client = create_vision_client(_config(*backends, timeout_seconds=75))
+    deadline = time.monotonic() + 3.0  # 1 s without the callback's 2 s
+    try:
+        result = await client.describe([JPEG], deadline=deadline, late=late)
+        assert result.answered_by["role"] == "fallback" and time.monotonic() < deadline - 2.0
+        assert (backends[0].captions, backends[1].captions) == (1, 1) and not client.primary.down
+    finally:
+        await client.close()
 
 
 async def test_closed_window_only_leaves_a_late_caption(client, backends):
@@ -453,23 +508,82 @@ async def test_probe_finds_the_model_list(backends, provider, path):
         await client.close()
 
 
-@pytest.mark.parametrize(("provider", "path"), [("anthropic", "/v1/models/m"), ("gemini", "/v1/models/m")])
-async def test_probe_looks_up_one_model(provider, path):
-    status = 200
+MODEL_LOOKUPS = [  # an alias resolves to another ID
+    ("anthropic", {"type": "model", "id": "m-20260101"}), ("gemini", {"name": "models/m-001"}),
+]
+
+
+@pytest.mark.parametrize(("provider", "model"), MODEL_LOOKUPS)
+async def test_probe_looks_up_one_model(provider, model):
+    status, body = 200, json.dumps(model)
 
     async def handler(_request: web.Request) -> web.Response:
-        return web.json_response({"id": "m-20260101"}, status=status)  # an alias resolves to another ID
+        return web.Response(text=body, status=status, content_type="application/json")
 
     app = web.Application()
-    app.router.add_get(path, handler)
+    app.router.add_get("/v1/models/m", handler)
     async with TestServer(app) as server:
         client = VisionClient(VisionConfig(
             provider=provider, base_url=str(server.make_url("/v1")), model="m", api_key="test-key"
         ))
         try:
             assert await client.probe()
+            for body in ("{}", "[]", "null", "", "true", '{"error": {"message": "no"}}', '{"id": " ", "name": 5}'):
+                assert await client.probe() is None, body
+            body = "<html>Sign in</html>"
+            with pytest.raises(ValueError):
+                await client.probe()
             status = 404
-            assert not await client.probe()
+            assert await client.probe() is False
+        finally:
+            await client.close()
+
+
+@pytest.mark.parametrize("body", ["<html>Sign in</html>", "{}"])
+@pytest.mark.parametrize("provider", ["anthropic", "gemini"])
+async def test_a_page_that_is_not_the_model_only_earns_one_trial(backends, provider, body):
+    lookups = attempts = 0
+
+    async def lookup(_request: web.Request) -> web.Response:
+        nonlocal lookups
+        lookups += 1
+        return web.Response(text=body, content_type="text/html" if body.startswith("<") else "application/json")
+
+    async def caption(_request: web.Request) -> web.Response:
+        nonlocal attempts
+        attempts += 1
+        return web.Response(status=500)
+
+    app = web.Application()
+    app.router.add_get("/v1/models/m", lookup)
+    app.router.add_post("/{path:.*}", caption)
+    async with TestServer(app) as server:
+        client = create_vision_client(_config(
+            *backends, provider=provider, base_url=str(server.make_url("/v1")), model="m", api_key="test-key"
+        ))
+        try:
+            await client.describe([JPEG])
+            await _until(lambda: client.primary.trial)
+            assert lookups >= 3 and client.primary.down
+            attempts = 0
+            results = await asyncio.gather(*(client.describe([JPEG]) for _ in range(3)))
+            assert {r.answered_by["role"] for r in results} == {"fallback"}
+            assert attempts == 1 and client.primary.down
+        finally:
+            await client.close()
+
+
+@pytest.mark.parametrize("body", ["5", '{"models": 5}', '{"data": {"id": "primary-model"}}'])
+async def test_model_list_of_another_shape_is_no_match(body):
+    async def handler(_request: web.Request) -> web.Response:
+        return web.Response(text=body, content_type="application/json")
+
+    app = web.Application()
+    app.router.add_get("/api/tags", handler)
+    async with TestServer(app) as server:
+        client = VisionClient(VisionConfig(provider="ollama", base_url=str(server.make_url("")), model="primary-model"))
+        try:
+            assert await client.probe() is False
         finally:
             await client.close()
 
@@ -554,6 +668,161 @@ async def test_captions_wait_their_turn_for_the_built_in_model(backends, tmp_pat
         await first
     finally:
         await client.close()
+
+
+class LocalModel:
+    """Stands in for the pipeline on the captioner's worker thread. A cancelled run leaves when allowed."""
+
+    def __init__(self, client: FailoverVisionClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.started: list[str] = []
+        self.active = self.most = 0
+        self.finish = threading.Event()  # runs answer
+        self.leave = threading.Event()  # cancelled runs stop
+        self.leave.set()
+        monkeypatch.setattr(client.local, "state", "ready")
+        monkeypatch.setattr(client.local, "_session", object())
+        monkeypatch.setattr(client.local, "_tensors", lambda images: images)
+        monkeypatch.setattr(client.local, "_run", self.run)
+
+    def run(self, _session, _system, user, _tensors, _schema, _max_tokens, cancel, **_options) -> str:
+        name = next(n for n in ("first", "second", "summary") if n in user)
+        self.started.append(name)
+        self.active += 1
+        self.most = max(self.most, self.active)
+        try:
+            while not self.finish.is_set():
+                if cancel.wait(0.005):
+                    self.leave.wait(5)
+                    raise _Cancelled()
+            return f"Seen by {name}."
+        finally:
+            self.active -= 1
+
+
+@pytest.fixture
+async def local_only(backends, tmp_path, monkeypatch) -> AsyncIterator[tuple[FailoverVisionClient, LocalModel]]:
+    """The primary is down, so every caption needs the built-in model."""
+    _no_retry(monkeypatch)
+    backends[0].status = 500
+    client = _local_fallback(backends[0], tmp_path)
+    model = LocalModel(client, monkeypatch)
+    client.primary.failed("HTTP 500", outage=True)
+    yield client, model
+    model.finish.set()
+    model.leave.set()
+    await client.close()
+
+
+async def test_summary_interrupts_the_running_caption_and_passes_the_waiting_one(local_only):
+    client, model = local_only
+    first = asyncio.create_task(client.describe([JPEG], hint="first"))
+    await _until(lambda: model.started == ["first"])
+    second = asyncio.create_task(client.describe([JPEG], hint="second"))
+    await asyncio.sleep(0.02)
+    summary = asyncio.create_task(
+        client.describe([JPEG], hint="summary", summary_only=True, deadline=time.monotonic() + 15)
+    )
+    await _until(lambda: "summary" in model.started)
+    model.finish.set()
+    assert (await summary).description == "Seen by summary."
+    assert (await first).description == "Seen by first."
+    assert (await second).description == "Seen by second."
+    # The interrupted caption keeps its place ahead of the one that came after it.
+    assert model.started == ["first", "summary", "first", "second"] and model.most == 1
+    assert not client.fallback.down and client.fallback.captions == 3
+
+
+async def test_summary_reaches_the_local_model_when_every_vision_slot_is_taken(local_only):
+    client, model = local_only
+    gate = _VlmGate(2)
+
+    async def caption(name: str) -> str:
+        async with gate.caption("cam", name) as slot:
+            return (await gate.describe_caption(slot, lambda: client.describe([JPEG], hint=name))).description
+
+    first = asyncio.create_task(caption("first"))
+    await _until(lambda: model.started == ["first"])
+    second = asyncio.create_task(caption("second"))  # holds the other slot, waiting for the model
+    await _until(lambda: len(gate._describing) == 2)
+    async with asyncio.timeout(3), gate.summary("event"):
+        summary = asyncio.create_task(client.describe([JPEG], hint="summary", summary_only=True))
+        await _until(lambda: "summary" in model.started)
+        model.finish.set()
+        assert (await summary).description == "Seen by summary."
+    assert await first == "Seen by first." and await second == "Seen by second."
+    assert model.most == 1 and not client.fallback.down
+
+
+async def test_summaries_wait_for_each_other(local_only):
+    client, model = local_only
+    first = asyncio.create_task(client.describe([JPEG], hint="first", summary_only=True))
+    await _until(lambda: model.started == ["first"])
+    second = asyncio.create_task(client.describe([JPEG], hint="second", summary_only=True))
+    await asyncio.sleep(0.05)
+    assert model.started == ["first"]
+    model.finish.set()
+    await asyncio.gather(first, second)
+    assert model.started == ["first", "second"]
+
+
+async def test_interrupted_caption_that_misses_the_window_is_no_outage(local_only, monkeypatch):
+    monkeypatch.setattr(vision_failover, "_CALLBACK_HEADROOM_S", 0.0)
+    client, model = local_only
+    caption = asyncio.create_task(client.describe([JPEG], hint="first", deadline=time.monotonic() + 0.4))
+    await _until(lambda: model.started == ["first"])
+    summary = asyncio.create_task(client.describe([JPEG], hint="summary", summary_only=True))
+    with pytest.raises(WindowClosedError):
+        await caption
+    assert not client.fallback.down
+    model.finish.set()
+    assert (await summary).description == "Seen by summary."
+
+
+async def test_local_turn_lasts_until_a_cancelled_run_has_left(local_only):
+    client, model = local_only
+    client.fallback.client.config.timeout_seconds = 0.3
+    model.leave.clear()
+    first = asyncio.create_task(client.describe([JPEG], hint="first"))
+    await _until(lambda: model.started == ["first"])
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first  # the caller doesn't wait for the model
+
+    second = asyncio.create_task(client.describe([JPEG], hint="second"))
+    await asyncio.sleep(0.5)  # longer than its time limit, which hasn't started
+    assert not second.done() and not client.fallback.down and model.started == ["first"]
+    model.finish.set()
+    model.leave.set()
+    assert (await second).description == "Seen by second."
+
+
+async def test_stuck_local_run_gives_up_its_turn(local_only, monkeypatch):
+    monkeypatch.setattr(vlm_openvino, "_HANG_GRACE_S", 0.2)
+    client, model = local_only
+    model.leave.clear()
+    first = asyncio.create_task(client.describe([JPEG], hint="first"))
+    await _until(lambda: model.started == ["first"])
+    first.cancel()
+    async with asyncio.timeout(3):
+        with pytest.raises(RuntimeError, match="is stuck"):
+            await client.describe([JPEG], hint="second")
+    assert client.fallback.down
+
+
+async def test_cancelled_waiters_leave_the_local_queue(local_only):
+    client, model = local_only
+    first = asyncio.create_task(client.describe([JPEG], hint="first"))
+    await _until(lambda: model.started == ["first"])
+    waiting = [
+        asyncio.create_task(client.describe([JPEG], hint="second", summary_only=summary)) for summary in (False, True)
+    ]
+    await asyncio.sleep(0)
+    for task in waiting:
+        task.cancel()
+    await asyncio.gather(*waiting, return_exceptions=True)
+    model.finish.set()
+    assert (await first).description == "Seen by first."
+    assert (await client.describe([JPEG], hint="second")).description == "Seen by second."
 
 
 async def test_built_in_model_is_held_to_its_own_timeout(backends, tmp_path, monkeypatch):

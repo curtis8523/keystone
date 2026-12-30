@@ -77,7 +77,7 @@ Restart Keystone from **Settings → Apps → Keystone → Info**.
 - **Unknown keys:** Keystone ignores unknown YAML settings and logs a warning at startup that identifies each one by its full dotted key, such as `Ignoring unknown YAML key 'acceleration.ffmpeg_transcod'`. Unknown keys inside a `cameras:` entry are reported as `cameras.<camera-id>.<setting>`.
 - **Invalid values:** Keystone checks values at startup and stops with an error that names the key, for example `lpr.threads must be between 1 and 16`. The file must be a YAML mapping, and a config path that does not exist fails with `Config file not found`.
 - **Environment variables:** `KEYSTONE_*` variables override the file. `keystone run` logs each override at startup. See [Environment variables](#environment-variables).
-- **`${VAR}` references:** Only `vision.api_key` accepts a reference in the form `"${VAR}"`. Keystone resolves it at startup and reports a missing or empty variable by name. For ONVIF motion sources, `password_env` takes the name of a variable instead. Other secrets, such as `controller.api_key`, `stt.api_key`, `lpr.openai_api_key` and `notifier.mqtt_password`, are literal values. To keep them out of the file, set their `KEYSTONE_*` variables.
+- **`${VAR}` references:** Only `vision.api_key` and `vision.fallback.api_key` accept a reference in the form `"${VAR}"`. Keystone resolves it at startup and reports a missing or empty variable by name. For ONVIF motion sources, `password_env` takes the name of a variable instead. Other secrets, such as `controller.api_key`, `stt.api_key`, `lpr.openai_api_key` and `notifier.mqtt_password`, are literal values. To keep them out of the file, set their `KEYSTONE_*` variables.
 - **YAML quoting:** YAML reads unquoted `no`, `yes`, `on` and `off` as booleans. Quote them where a text value is meant, such as `vision.language: "no"` or `aiport.camera_motion_events: "off"`.
 - **Paths:** `<state_dir>` in the defaults below means the resolved `state_dir`. Empty model and cache directories default to folders under it.
 
@@ -255,6 +255,12 @@ The Linux installers also read install-time variables such as `KEYSTONE_REF`, `K
 | `KEYSTONE_VISION_CROSS_CAMERA_MIN_SIMILARITY` | `vision.cross_camera_min_similarity` | number |
 | `KEYSTONE_VISION_CROSS_CAMERA_RELAXED_SIMILARITY` | `vision.cross_camera_relaxed_similarity` | number |
 | `KEYSTONE_VISION_CROSS_CAMERA_MAX_SIGHTINGS` | `vision.cross_camera_max_sightings` | integer |
+| `KEYSTONE_VISION_FALLBACK_PROVIDER` | `vision.fallback.provider` | text |
+| `KEYSTONE_VISION_FALLBACK_BASE_URL` | `vision.fallback.base_url` | text |
+| `KEYSTONE_VISION_FALLBACK_MODEL` | `vision.fallback.model` | text |
+| `KEYSTONE_VISION_FALLBACK_API_KEY` | `vision.fallback.api_key` | text |
+| `KEYSTONE_VISION_FALLBACK_TIMEOUT` | `vision.fallback.timeout_seconds` | number |
+| `KEYSTONE_VISION_FALLBACK_DEVICE` | `vision.fallback.device` | text |
 | `KEYSTONE_ACCEL_ENABLED` | `acceleration.enabled` | boolean |
 | `KEYSTONE_ACCEL_PROVIDER` | `acceleration.provider` | text |
 | `KEYSTONE_ACCEL_CPU_MODELS` | `acceleration.cpu_models` | comma-separated list |

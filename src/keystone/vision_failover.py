@@ -8,12 +8,14 @@ background, with a delay that doubles up to 15 minutes and never gives up.
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import itertools
 import logging
 import math
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +37,6 @@ RETRY_MAX_S = 900.0
 # Kept back for the fallback even when it usually answers faster: its model may have to load first.
 _MIN_RESERVE_S = 15.0
 _MIN_ATTEMPT_S = 1.0
-# With less of Protect's window left than this, a caption that may be late goes straight to its late try.
-_MIN_WINDOW_S = 5.0
 # Protect also has to receive the caption before its window closes.
 _CALLBACK_HEADROOM_S = 2.0
 # Statuses that reject one request (an image too large, an unsupported field), not the server.
@@ -67,6 +67,76 @@ def _is_outage(client: VisionClient, exc: Exception) -> bool:
     return client.local is not None and not client.ready
 
 
+@dataclass(order=True)
+class _Place:
+    """One request's place in line for the built-in model."""
+
+    caption: bool  # AI Summaries go first
+    number: int = field(default_factory=itertools.count().__next__)
+    turn: asyncio.Future[None] | None = field(default=None, compare=False)
+    attempt: asyncio.Timeout | None = field(default=None, compare=False)
+    interrupted: bool = field(default=False, compare=False)
+
+    def interrupt(self) -> None:
+        """End its turn with a ``TimeoutError``."""
+        if self.attempt is not None:
+            if self.attempt.expired():
+                return
+            self.attempt.reschedule(asyncio.get_running_loop().time())
+        self.interrupted = True
+
+
+class _LocalQueue:
+    """Turns for the built-in model, which answers one request at a time.
+
+    An AI Summary has seconds to answer, so it interrupts a caption, which then tries again.
+    """
+
+    def __init__(self, local: Any) -> None:
+        self._local = local
+        self._waiting: list[_Place] = []
+        self._current: _Place | None = None
+        self._leaving = False
+
+    @asynccontextmanager
+    async def turn(self, place: _Place) -> AsyncIterator[None]:
+        place.turn = asyncio.get_running_loop().create_future()
+        place.attempt, place.interrupted = None, False
+        self._waiting.append(place)
+        self._call_next()
+        if not place.caption and self._current is not None and self._current.caption:
+            self._current.interrupt()
+        try:
+            await place.turn
+            if place.interrupted:  # before it started
+                raise TimeoutError
+            yield
+        finally:
+            if self._current is not place:
+                self._waiting.remove(place)
+            else:
+                self._current = None
+                # A cancelled run holds the model until its next token.
+                leaving = self._local.leaving
+                if leaving is not None and not leaving.done():
+                    self._leaving = True
+                    leaving.add_done_callback(self._left)
+                self._call_next()
+
+    def _left(self, _leaving: asyncio.Future[str]) -> None:
+        self._leaving = False
+        self._call_next()
+
+    def _call_next(self) -> None:
+        if self._current is not None or self._leaving:
+            return
+        # A cancelled request stays in line until its task notices.
+        if (place := min((p for p in self._waiting if not p.turn.done()), default=None)) is not None:
+            self._waiting.remove(place)
+            self._current = place
+            place.turn.set_result(None)
+
+
 class _Backend:
     """One vision client and its circuit breaker."""
 
@@ -74,8 +144,7 @@ class _Backend:
         self.role = role
         self.client = client
         self.down = False
-        # The built-in model answers one caption at a time.
-        self.turn = asyncio.Semaphore(1) if client.local is not None else contextlib.nullcontext()
+        self._queue = _LocalQueue(client.local) if client.local is not None else None
         # Down, but one request may try it: the background checks can't tell whether it works.
         self.trial = False
         self.last_error: str | None = None
@@ -129,6 +198,9 @@ class _Backend:
             self.role, self.label, self._retry_delay(), error,
         )
         self._recovery = asyncio.create_task(self._recover(), name=f"vision-{self.role}-recovery")
+
+    def turn(self, place: _Place) -> AbstractAsyncContextManager[None]:
+        return nullcontext() if self._queue is None else self._queue.turn(place)
 
     def claim_trial(self) -> bool:
         claimed, self.trial = self.trial, False
@@ -289,13 +361,14 @@ class FailoverVisionClient:
         def ask(client: VisionClient) -> Awaitable[VisionResult]:
             return client.describe(images, **options)
 
+        summary = bool(options.get("summary_only"))
         try:
-            backend, result = await self._first_answer(self._backends, ask, deadline, late)
+            backend, result = await self._first_answer(self._backends, ask, deadline, summary=summary)
         except WindowClosedError as exc:
             if not late:
                 raise
             LOG.info("No caption within Protect's window (%s). Trying again for local history", exc)
-            backend, result = await self._first_answer(self._backends, ask)
+            backend, result = await self._first_answer(self._backends, ask, summary=summary)
         result.answered_by = {
             "role": backend.role, "provider": backend.client.config.provider, "model": backend.model,
         }
@@ -313,12 +386,13 @@ class FailoverVisionClient:
         backends: tuple[_Backend, ...],
         ask: Callable[[VisionClient], Awaitable[T]],
         deadline: float | None = None,
-        late: bool = False,
+        *,
+        summary: bool = False,
     ) -> tuple[_Backend, T]:
         started = time.monotonic()
         full_end = started + self.config.timeout_seconds
         window_end = math.inf if deadline is None else deadline - _CALLBACK_HEADROOM_S
-        if window_end - started <= (_MIN_WINDOW_S if late else 0):
+        if window_end <= started:
             raise WindowClosedError("no time left before Protect stops waiting")
         errors: list[str] = []
         cut_short = False
@@ -329,43 +403,51 @@ class FailoverVisionClient:
                 cut_short |= window_end < full_end
                 break
             reserve = backend is self.primary and not errors and len(backends) > 1
-            limit, full_limit = 0.0, math.inf  # until its turn, when only the window can end the wait
             trial = backend.claim_trial()
-            try:
-                # Waiting for other captions only counts against Protect's window.
-                async with asyncio.timeout(window_end - started) as window, backend.turn:
-                    waited = time.monotonic() - started
-                    started += waited
-                    full_end += waited
-                    limit = self._limit(backend, min(full_end, window_end) - started, reserve)
-                    full_limit = self._limit(backend, full_end - started, reserve)
-                    window.reschedule(None)
-                    async with asyncio.timeout(limit):
-                        result = await ask(backend.client)
-            except (CameraNotAllowedError, asyncio.CancelledError):
-                if trial:
-                    backend.return_trial()
-                raise
-            except Exception as exc:
-                timed_out = isinstance(exc, TimeoutError) and not str(exc)
-                error = (
-                    f"no answer within {time.monotonic() - started:.0f}s" if timed_out else backend.describe_error(exc)
-                )
-                cut_short |= timed_out and limit < full_limit
-                # Missing a window that Protect made very short doesn't mean the backend is down.
-                rushed = timed_out and limit < min(_MIN_RESERVE_S, full_limit)
-                backend.failed(error, outage=_is_outage(backend.client, exc) and not rushed)
-                errors.append(f"{backend.role} ({backend.label}): {error}")
-                continue
-            backend.succeeded(time.monotonic() - started)
-            if errors:
-                LOG.warning("Vision %s answered instead of %s", backend.role, errors[0])
-            return backend, result
+            place = _Place(caption=not summary)
+            while True:
+                limit, full_limit = 0.0, math.inf  # until its turn, when only the window can end the wait
+                try:
+                    # Waiting for other captions only counts against Protect's window.
+                    async with asyncio.timeout(window_end - started) as window, backend.turn(place):
+                        waited = time.monotonic() - started
+                        started += waited
+                        full_end += waited
+                        limit = self._limit(backend, min(full_end, window_end) - started, reserve)
+                        full_limit = self._limit(backend, full_end - started, reserve)
+                        window.reschedule(None)
+                        async with asyncio.timeout(limit) as place.attempt:
+                            result = await ask(backend.client)
+                except (CameraNotAllowedError, asyncio.CancelledError):
+                    if trial:
+                        backend.return_trial()
+                    raise
+                except Exception as exc:
+                    seconds = time.monotonic() - started
+                    if place.interrupted and isinstance(exc, TimeoutError):
+                        LOG.info("Vision %s paused a caption for an AI Summary; retrying after it", backend.role)
+                        started += seconds
+                        full_end += seconds
+                        continue
+                    timed_out = isinstance(exc, TimeoutError) and not str(exc)
+                    error = f"no answer within {seconds:.0f}s" if timed_out else backend.describe_error(exc)
+                    cut_short |= timed_out and limit < full_limit
+                    # Missing a window that Protect made very short doesn't mean the backend is down.
+                    rushed = timed_out and limit < min(_MIN_RESERVE_S, full_limit)
+                    backend.failed(error, outage=_is_outage(backend.client, exc) and not rushed)
+                    errors.append(f"{backend.role} ({backend.label}): {error}")
+                    break
+                backend.succeeded(time.monotonic() - started)
+                if errors:
+                    LOG.warning("Vision %s answered instead of %s", backend.role, errors[0])
+                return backend, result
         # Not chained to the last error, whose text can quote the private request.
         raise (WindowClosedError if cut_short else RuntimeError)("; ".join(errors))
 
     def _limit(self, backend: _Backend, budget: float, reserve: bool) -> float:
         """Seconds ``backend`` gets out of ``budget``, after what ``reserve`` keeps for the fallback."""
-        if reserve:
+        if reserve and self.fallback.ready:
             budget -= min(self.fallback.expected_seconds, budget / 2)
+        elif reserve and self.primary.down:  # neither is known to work, so both get a try
+            budget -= min(_MIN_RESERVE_S, budget / 2)
         return min(budget, backend.client.config.timeout_seconds)

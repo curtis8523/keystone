@@ -570,7 +570,7 @@ def parse_vision_output(
     """Parse structured JSON from VLM output, tolerating fenced JSON or plain text.
 
     Vehicle makes are checked against the description only when it is English. ``strict`` refuses
-    broken JSON and JSON that describes nothing, instead of making a caption of it.
+    broken JSON and JSON without a text description or tags, instead of making a caption of it.
     """
     raw = (raw_text or "").strip()
     if not raw:
@@ -611,16 +611,18 @@ def parse_vision_output(
             summary = " ".join(cleaned.split())[:240]
             return VisionResult(description=summary)
 
-    desc = str(parsed.get("description") or "").strip()
-    desc = " ".join(desc.split())[:300]
-    raw_tags = parsed.get("tags") or []
+    raw_desc = parsed.get("description")
+    if strict and not isinstance(raw_desc, str):
+        raw_desc = None
+    desc = " ".join(str(raw_desc or "").split())[:300]
+    raw_tags = parsed.get("tags")
     # "lowercase" is the schema's own placeholder value (the prompt's example literally shows
     # `"tags":["lowercase"]`), never a real descriptive tag. A model that echoes the schema back
     # instead of filling it in must not have that placeholder saved as a tag, nor used below as
     # the caption when description is also empty.
     tags = [
         str(t).strip().lower()
-        for t in raw_tags
+        for t in (raw_tags if isinstance(raw_tags, list) else ())
         if isinstance(t, str) and t.strip() and t.strip().lower() != "lowercase"
     ]
     raw_attrs = parsed.get("attributes")
@@ -969,7 +971,8 @@ def _lists_model(data: Any, model: str) -> bool:
     """Whether an Ollama or OpenAI-style model list has ``model``."""
     if isinstance(data, dict):
         data = data.get("models") or data.get("data")
-    names = {str(item.get(key)) for item in data or () if isinstance(item, dict) for key in ("id", "name", "model")}
+    items = [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    names = {str(item.get(key)) for item in items for key in ("id", "name", "model")}
     return not names.isdisjoint({model, f"{model}:latest", f"models/{model}"})
 
 
@@ -1469,7 +1472,7 @@ class VisionClient:
         return [p._replace(path=p.path.removesuffix("/chat/completions") + "/models").geturl() for p in parts]
 
     async def probe(self) -> bool | None:
-        """Whether the backend lists the model, without running it. None when it has no list to check.
+        """Whether the backend lists the model, without running it. None when it can't tell.
 
         Raises when it is unreachable or refuses. A built-in model that isn't loaded is loaded.
         """
@@ -1478,7 +1481,8 @@ class VisionClient:
             if not self.ready:
                 raise RuntimeError(self.last_error or "the local model is not ready")
             return True
-        lookup = self.config.provider.lower() in {"anthropic", "gemini"}  # one model, not a list
+        # These look up one model, whose own name is in this field. It can differ from an alias.
+        name_field = {"anthropic": "id", "gemini": "name"}.get(self.config.provider.lower())
         session = await self._get_session()
         for url in self._model_urls():
             async with session.get(
@@ -1487,12 +1491,16 @@ class VisionClient:
             ) as resp:
                 self._check_status("Model check", resp.status)
                 if resp.status in {404, 405, 501}:
-                    if lookup:
+                    if name_field:
                         return False
                     continue
                 if resp.status != 200:
                     raise VisionHTTPError(f"Model check HTTP {resp.status}", resp.status)
-                return lookup or _lists_model(await resp.json(content_type=None), self.config.model)
+                data = await resp.json(content_type=None)
+                if name_field is None:
+                    return _lists_model(data, self.config.model)
+                name = data.get(name_field) if isinstance(data, dict) else None
+                return True if isinstance(name, str) and name.strip() else None
         return None
 
     def _check_status(self, label: str, status: int) -> None:

@@ -263,6 +263,7 @@ class OpenVinoCaptioner:
         self._failed_devices: dict[str, str] = {}  # devices that failed real captions, skipped on reload
         self._failures_in_a_row = 0
         self._running: threading.Event | None = None  # the cancel flag of the caption on the thread
+        self.leaving: asyncio.Future[str] | None = None  # done once the last cancelled run is off the thread
         self._stuck = False  # a cancelled run never returned: the one worker thread is gone
         self._stuck_lock = threading.Lock()  # the run finishing and the hang check never both win
         self._waiting: set[asyncio.Future[str]] = set()  # captions submitted to the thread, not yet done
@@ -400,9 +401,8 @@ class OpenVinoCaptioner:
             raise RuntimeError(f"Local vision model not ready: {self.last_error or self.state}")
         cancel = threading.Event()
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(
-            self._executor, self._generate_sync, system, user, images, schema, max_tokens, cancel
-        )
+        run = self._executor.submit(self._generate_sync, system, user, images, schema, max_tokens, cancel)
+        future = asyncio.wrap_future(run)
         self._waiting.add(future)
         try:
             return await future
@@ -411,12 +411,14 @@ class OpenVinoCaptioner:
             if self._stuck and not (task and task.cancelling()):  # _check_stuck dropped this queued caption
                 raise RuntimeError(f"Local vision model not ready: {self.last_error}") from None
             cancel.set()  # the streamer stops at the next token, freeing the GPU for whoever needs it
-            loop.call_later(_HANG_GRACE_S, self._check_stuck, cancel)
+            self.leaving = leaving = asyncio.wrap_future(run)
+            leaving.add_done_callback(lambda f: f.cancelled() or f.exception())  # nobody needs its error
+            loop.call_later(_HANG_GRACE_S, self._check_stuck, cancel, leaving)
             raise
         finally:
             self._waiting.discard(future)
 
-    def _check_stuck(self, cancel: threading.Event) -> None:
+    def _check_stuck(self, cancel: threading.Event, leaving: asyncio.Future[str]) -> None:
         """Runs on the event loop ``_HANG_GRACE_S`` after a cancel: is that run still on the thread?
 
         A pipeline waiting on a GPU fence that never signals produces no token, so the streamer never
@@ -432,6 +434,7 @@ class OpenVinoCaptioner:
             "cancelled: the OpenVINO pipeline is stuck (GPU driver hang?). Restart Keystone to recover."
         )
         LOG.error("Local vision model %s: %s", self.model, self.last_error)
+        leaving.cancel()  # nobody should wait for it any longer
         for waiting in list(self._waiting):  # captions queued behind the stuck run fail now, not at their budget
             waiting.cancel()
         from .ort_runtime import GPU_WATCHDOG
